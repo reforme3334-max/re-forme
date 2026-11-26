@@ -43,12 +43,20 @@ import {
   FolderOpen,
   Edit2,
   Minus,
+  Stethoscope,
 } from 'lucide-react';
 import { Modal } from '@/components/ui/modal';
 import { PatientNameLink } from './PatientNameLink';
 import { openPatientDossier } from '@/lib/patientNavigation';
 import { ClubAccessModal } from '@/components/clubs/ClubAccessModal';
 import { openClubPortalPreview } from '@/lib/clubPortalUtils';
+import { NewPathologyModal } from './NewPathologyModal';
+import { STANDARD_MOTIFS } from '@/lib/motifUtils';
+import {
+  getActivePathologySummary,
+  resolvePatientPathologies,
+  savePathologiesToPatientNotes,
+} from '@/lib/pathologyUtils';
 import Papa from 'papaparse';
 
 interface Patient {
@@ -62,6 +70,8 @@ interface Patient {
   adresse?: string;
   pathologie?: string;
   nombre_seances?: number;
+  forfait_seances?: number;
+  notes_antecedents?: any;
   atcd?: string;
   has_access?: boolean;
   created_at: string;
@@ -131,6 +141,11 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
   const [patientForSeances, setPatientForSeances] = useState<Patient | null>(null);
   const [seancesModalValue, setSeancesModalValue] = useState<string>('10');
   const [savingSeancesModal, setSavingSeancesModal] = useState(false);
+
+  // New Pathology Modal state (for returning / existing patients)
+  const [patientForNewPathology, setPatientForNewPathology] = useState<Patient | null>(null);
+  const [therapists, setTherapists] = useState<any[]>([]);
+  const [availableMotifs, setAvailableMotifs] = useState<string[]>(STANDARD_MOTIFS);
 
   // Manage Partner Clubs Modal state
   const [isClubsModalOpen, setIsClubsModalOpen] = useState(false);
@@ -252,8 +267,10 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
 
     const handleFocus = () => fetchPatients();
     const handlePainEvent = () => fetchPatients();
+    const handlePathologyEvent = () => fetchPatients();
     window.addEventListener('focus', handleFocus);
     window.addEventListener('reforme_pain_updated', handlePainEvent);
+    window.addEventListener('reforme_pathology_updated', handlePathologyEvent);
 
     const channel = supabase
       .channel('patient-manager-live-pain')
@@ -273,6 +290,7 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
     return () => {
       window.removeEventListener('focus', handleFocus);
       window.removeEventListener('reforme_pain_updated', handlePainEvent);
+      window.removeEventListener('reforme_pathology_updated', handlePathologyEvent);
       supabase.removeChannel(channel);
     };
   }, []);
@@ -302,19 +320,30 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
       const loadedPatients = (pData as Patient[]) || [];
       setPatients(loadedPatients);
 
-      const [appData, treatData, billData, clubsList] = await Promise.all([
-        fetchAllRows('appointments', 'patient_id, statut, date_heure', {
+      const [appData, treatData, billData, clubsList, therRes, motifsRes] = await Promise.all([
+        fetchAllRows('appointments', 'id, patient_id, statut, date_heure, notes_seance, created_at', {
           column: 'date_heure',
           ascending: false,
         }),
-        fetchAllRows('treatments', 'id, patient_id, statut, nombre_seances_prescrites'),
+        fetchAllRows(
+          'treatments',
+          'id, patient_id, motif, statut, nombre_seances_prescrites, date_debut, medecin_prescripteur, created_at'
+        ),
         fetchAllRows('billings', 'patient_id, type_paiement'),
         fetchPartnerClubs(supabase, loadedPatients),
+        supabase.from('therapists').select('id, nom, prenom').order('nom'),
+        supabase.from('seance_motifs').select('nom'),
       ]);
 
       setAppointments(appData || []);
       setTreatments(treatData || []);
       setPartnerClubs(clubsList);
+      if (therRes.data) setTherapists(therRes.data);
+      if (motifsRes.data) {
+        setAvailableMotifs(
+          Array.from(new Set([...STANDARD_MOTIFS, ...motifsRes.data.map((m: any) => m.nom)]))
+        );
+      }
 
       const mutIds = new Set<string>();
       for (const b of billData || []) {
@@ -668,13 +697,9 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
     e.preventDefault();
     e.stopPropagation();
     if (!canEditSessionCount) return;
-    const activeTr = treatments.find(
-      (t) => t.patient_id === patient.id && t.statut === 'En cours'
-    );
-    const currentPrescribed =
-      activeTr?.nombre_seances_prescrites || patient.nombre_seances || 0;
+    const summary = getActivePathologySummary(patient, appointments, treatments);
     setPatientForSeances(patient);
-    setSeancesModalValue(String(currentPrescribed));
+    setSeancesModalValue(String(summary.activePrescribedCount || 0));
   };
 
   const handleSaveQuickSeances = async (e: React.FormEvent) => {
@@ -691,28 +716,43 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
         .eq('id', patientForSeances.id);
       if (updErr) throw updErr;
 
-      const patTrs = treatments.filter((t) => t.patient_id === patientForSeances.id);
-      const activeTr =
-        patTrs.find((t) => t.statut === 'En cours') ||
-        (patTrs.length === 1 ? patTrs[0] : null);
+      const summary = getActivePathologySummary(patientForSeances, appointments, treatments);
+      const activeEp = summary.activeEpisode;
 
-      if (activeTr?.id) {
+      if (activeEp && activeEp.source === 'treatments') {
         const { error: trErr } = await supabase
           .from('treatments')
           .update({ nombre_seances_prescrites: parsed })
-          .eq('id', activeTr.id);
+          .eq('id', activeEp.id);
         if (!trErr) {
           setTreatments((prev) =>
             prev.map((t) =>
-              t.id === activeTr.id ? { ...t, nombre_seances_prescrites: parsed } : t
+              t.id === activeEp.id ? { ...t, nombre_seances_prescrites: parsed } : t
             )
           );
         }
       }
 
+      let nextNotesPayload: string | undefined;
+      if (summary.episodes.some((ep) => ep.source !== 'patient_legacy') && activeEp) {
+        const updatedEpisodes = summary.episodes.map((ep) =>
+          ep.id === activeEp.id ? { ...ep, nombre_seances_prescrites: parsed } : ep
+        );
+        const saved = await savePathologiesToPatientNotes(patientForSeances.id, updatedEpisodes);
+        if (saved.success) {
+          nextNotesPayload = saved.notesPayload;
+        }
+      }
+
       setPatients((prev) =>
         prev.map((p) =>
-          p.id === patientForSeances.id ? { ...p, nombre_seances: parsed } : p
+          p.id === patientForSeances.id
+            ? {
+                ...p,
+                nombre_seances: parsed,
+                ...(nextNotesPayload ? { notes_antecedents: nextNotesPayload } : {}),
+              }
+            : p
         )
       );
       setPatientForSeances(null);
@@ -798,17 +838,17 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
 
   const getPatientAlertBadge = (patientItem: Patient) => {
     const pAppts = appointments.filter((a) => a.patient_id === patientItem.id);
-    const completedAppts = pAppts.filter(
-      (a) => a.statut === 'Effectué' || a.statut === 'Impayé'
-    );
+    const summary = getActivePathologySummary(patientItem, pAppts, treatments);
+    const completedAppts = summary.activePerformedAppointments;
 
     const nowLocalDate = getMoroccoNow();
     const upcomingAppts = pAppts.filter((a) => {
+      if (a.statut === 'Annulé') return false;
       const apptDate = parseClinicDate(a.date_heure);
       return apptDate >= nowLocalDate;
     });
 
-    const completedCount = completedAppts.length;
+    const completedCount = summary.activePerformedCount;
     const hasUpcoming = upcomingAppts.length > 0;
 
     let lastApptDate: Date | null = null;
@@ -817,8 +857,10 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
         (a, b) => parseClinicDate(b.date_heure).getTime() - parseClinicDate(a.date_heure).getTime()
       );
       lastApptDate = parseClinicDate(sortedCompleted[0].date_heure);
-    } else if (pAppts.length > 0) {
-      const pastAppts = pAppts.filter((a) => parseClinicDate(a.date_heure) < nowLocalDate);
+    } else if (summary.activeAppointments.length > 0) {
+      const pastAppts = summary.activeAppointments.filter(
+        (a) => a.statut !== 'Annulé' && parseClinicDate(a.date_heure) < nowLocalDate
+      );
       if (pastAppts.length > 0) {
         const sortedPast = [...pastAppts].sort(
           (a, b) => parseClinicDate(b.date_heure).getTime() - parseClinicDate(a.date_heure).getTime()
@@ -827,18 +869,12 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
       }
     }
 
-    let prescribed = patientItem.nombre_seances || 0;
-    const activeTreats = treatments.filter(
-      (t) => t.patient_id === patientItem.id && t.statut === 'En cours'
-    );
-    if (activeTreats.length > 0) {
-      prescribed = activeTreats[0].nombre_seances_prescrites || prescribed;
-    }
+    const prescribed = summary.activePrescribedCount;
 
     if (prescribed > 0 && completedCount < prescribed && !hasUpcoming) {
       return {
         text: `Incomplet (${completedCount}/${prescribed})`,
-        tooltip: `${completedCount} séance(s) sur ${prescribed} réalisées, sans prochain RDV`,
+        tooltip: `${completedCount} séance(s) sur ${prescribed} réalisées (${summary.activePathologyName}), sans prochain RDV`,
         className: 'bg-amber-50 text-amber-700 border-amber-200',
       };
     } else if (lastApptDate && !hasUpcoming) {
@@ -934,7 +970,15 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
     const matchDate = searchDateNaissance ? p.date_naissance === searchDateNaissance : true;
     const matchTel = searchTelephone ? Boolean(p.telephone?.includes(searchTelephone)) : true;
     const matchPatho = searchPathologie
-      ? Boolean(p.pathologie?.toLowerCase().includes(searchPathologie.toLowerCase()))
+      ? (() => {
+          const needle = searchPathologie.toLowerCase();
+          if (p.pathologie?.toLowerCase().includes(needle)) return true;
+          const episodes = resolvePatientPathologies(
+            p,
+            treatments.filter((t) => t.patient_id === p.id)
+          );
+          return episodes.some((ep) => ep.motif.toLowerCase().includes(needle));
+        })()
       : true;
 
     return (
@@ -1738,53 +1782,87 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
                         </td>
                         <td className="px-4 py-4">
                           <div className="space-y-1">
-                            {patient.pathologie ? (
-                              <div
-                                className="text-sm font-medium text-slate-700 truncate max-w-[140px]"
-                                title={patient.pathologie}
-                              >
-                                {patient.pathologie}
-                              </div>
-                            ) : (
-                              <span className="text-slate-400 italic text-xs">Non renseigné</span>
-                            )}
                             {(() => {
-                              const doneCount = appointments.filter(
-                                (a) =>
-                                  a.patient_id === patient.id &&
-                                  (a.statut === 'Effectué' || a.statut === 'Impayé')
-                              ).length;
-                              const activeTr = treatments.find(
-                                (t) => t.patient_id === patient.id && t.statut === 'En cours'
+                              const pathoSummary = getActivePathologySummary(
+                                patient,
+                                appointments,
+                                treatments
                               );
-                              const prescribed =
-                                activeTr?.nombre_seances_prescrites ||
-                                patient.nombre_seances ||
-                                0;
+                              const activeName =
+                                pathoSummary.activePathologyName !== 'Non renseigné'
+                                  ? pathoSummary.activePathologyName
+                                  : patient.pathologie;
+                              const doneCount = pathoSummary.activePerformedCount;
+                              const prescribed = pathoSummary.activePrescribedCount;
 
-                              return canEditSessionCount ? (
-                                <button
-                                  type="button"
-                                  onClick={(e) => handleOpenSeancesModal(patient, e)}
-                                  title="Modifier le nombre de séances prescrites"
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-50 hover:bg-primary-50 border border-slate-200 hover:border-primary-200 text-xs font-semibold text-slate-700 hover:text-primary-700 transition-colors cursor-pointer tabular-nums"
-                                >
-                                  <span>
-                                    {prescribed > 0
-                                      ? `${doneCount}/${prescribed} séance(s)`
-                                      : doneCount > 0
-                                      ? `${doneCount} réalisée(s) • Fixer total`
-                                      : '+ Fixer séances'}
-                                  </span>
-                                  <Edit2 className="h-2.5 w-2.5 opacity-70" />
-                                </button>
-                              ) : prescribed > 0 || doneCount > 0 ? (
-                                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-600 tabular-nums">
-                                  {prescribed > 0
-                                    ? `${doneCount}/${prescribed} séance(s)`
-                                    : `${doneCount} séance(s)`}
-                                </span>
-                              ) : null;
+                              return (
+                                <>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    {activeName ? (
+                                      <div
+                                        className="text-sm font-medium text-slate-700 truncate max-w-[155px]"
+                                        title={activeName}
+                                      >
+                                        {activeName}
+                                      </div>
+                                    ) : (
+                                      <span className="text-slate-400 italic text-xs">
+                                        Non renseigné
+                                      </span>
+                                    )}
+                                    {pathoSummary.previousEpisodes.length > 0 && (
+                                      <span
+                                        className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold"
+                                        title={`Ancienne(s) pathologie(s) : ${pathoSummary.previousEpisodes
+                                          .map((e) => e.motif)
+                                          .join(', ')}`}
+                                      >
+                                        +{pathoSummary.previousEpisodes.length} anc.
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="flex items-center flex-wrap gap-1.5">
+                                    {canEditSessionCount ? (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => handleOpenSeancesModal(patient, e)}
+                                        title="Modifier le nombre de séances prescrites"
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-50 hover:bg-primary-50 border border-slate-200 hover:border-primary-200 text-xs font-semibold text-slate-700 hover:text-primary-700 transition-colors cursor-pointer tabular-nums"
+                                      >
+                                        <span>
+                                          {prescribed > 0
+                                            ? `${doneCount}/${prescribed} séance(s)`
+                                            : doneCount > 0
+                                            ? `${doneCount} réalisée(s) • Fixer total`
+                                            : '+ Fixer séances'}
+                                        </span>
+                                        <Edit2 className="h-2.5 w-2.5 opacity-70" />
+                                      </button>
+                                    ) : prescribed > 0 || doneCount > 0 ? (
+                                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-600 tabular-nums">
+                                        {prescribed > 0
+                                          ? `${doneCount}/${prescribed} séance(s)`
+                                          : `${doneCount} séance(s)`}
+                                      </span>
+                                    ) : null}
+
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        setPatientForNewPathology(patient);
+                                      }}
+                                      title="Ajouter une nouvelle pathologie avec ses nouvelles séances"
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-primary-50/70 hover:bg-primary-100 border border-primary-200/80 text-[11px] font-bold text-primary-700 transition-colors cursor-pointer"
+                                    >
+                                      <Stethoscope className="h-2.5 w-2.5" />
+                                      <span>+ Nv. pathologie</span>
+                                    </button>
+                                  </div>
+                                </>
+                              );
                             })()}
                             {(() => {
                               const fus = (patient as any).follow_up_status;
@@ -2246,11 +2324,8 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
               </div>
               <span className="font-bold text-primary-700 tabular-nums">
                 {
-                  appointments.filter(
-                    (a) =>
-                      a.patient_id === patientForSeances.id &&
-                      (a.statut === 'Effectué' || a.statut === 'Impayé')
-                  ).length
+                  getActivePathologySummary(patientForSeances, appointments, treatments)
+                    .activePerformedCount
                 }{' '}
                 réalisée(s)
               </span>
@@ -2571,6 +2646,26 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
             if (refreshed) setClubForAccessModal(refreshed);
           }
         }}
+      />
+
+      <NewPathologyModal
+        isOpen={Boolean(patientForNewPathology)}
+        onClose={() => setPatientForNewPathology(null)}
+        patient={patientForNewPathology}
+        appointments={
+          patientForNewPathology
+            ? appointments.filter((a) => a.patient_id === patientForNewPathology.id)
+            : []
+        }
+        treatments={
+          patientForNewPathology
+            ? treatments.filter((t) => t.patient_id === patientForNewPathology.id)
+            : []
+        }
+        therapists={therapists}
+        availableMotifs={availableMotifs}
+        canEditSessionCount={canEditSessionCount}
+        onSuccess={fetchPatients}
       />
     </div>
   );

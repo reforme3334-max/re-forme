@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Users, Wallet, Activity, AlertCircle, Send, Calendar, Lock, Mail, AlertTriangle, Phone, Clock, Bell, ArrowRight, Check, HeartPulse } from 'lucide-react';
+import { Users, Wallet, Activity, AlertCircle, Send, Calendar, Lock, Mail, AlertTriangle, Phone, Clock, Bell, ArrowRight, Check, HeartPulse, BarChart3, CalendarDays, TrendingUp, TrendingDown } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import { LineChart, Line, PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts';
 import { supabase } from '../lib/supabaseClient';
@@ -23,6 +23,10 @@ import {
   isUnpaidBillingStatus,
 } from '../lib/financeUtils';
 import { getMoroccoNow, getMoroccoTodayStr, parseClinicDate } from '../lib/timeUtils';
+import {
+  parseAppointmentNoteMetadata,
+  getActivePathologySummary,
+} from '../lib/pathologyUtils';
 
 // Components
 const StatCard = ({ title, value, icon: Icon, description, colorClass = "text-indigo-600", bgClass = "bg-indigo-50", trend, trendType = "positive" }: any) => {
@@ -86,11 +90,14 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
 
     const handleFocus = () => fetchData();
     const handlePainEvent = () => fetchData();
+    const handlePathologyEvent = () => fetchData();
     window.addEventListener('focus', handleFocus);
     window.addEventListener('reforme_pain_updated', handlePainEvent);
+    window.addEventListener('reforme_pathology_updated', handlePathologyEvent);
     return () => {
       window.removeEventListener('focus', handleFocus);
       window.removeEventListener('reforme_pain_updated', handlePainEvent);
+      window.removeEventListener('reforme_pathology_updated', handlePathologyEvent);
     };
   }, []);
 
@@ -100,27 +107,18 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
       const [patients, billings, rawAppointments, treatments, therapists] = await Promise.all([
         fetchAllRows('patients', 'id, nom, prenom, created_at, pathologie, telephone, email, nombre_seances, has_access, follow_up_status, last_follow_up_date, notes_antecedents'),
         fetchAllRows('billings', 'id, patient_id, appointment_id, montant, statut, date_facturation, appointments(id, date_heure, statut)', { column: 'date_facturation', ascending: false }),
-        fetchAllRows('appointments', 'id, patient_id, therapist_id, date_heure, statut, notes_seance', { column: 'date_heure', ascending: false }),
+        fetchAllRows('appointments', 'id, patient_id, therapist_id, date_heure, statut, notes_seance, created_at', { column: 'date_heure', ascending: false }),
         fetchAllRows('treatments', '*'),
         fetchAllRows('therapists', 'id, nom, prenom, specialite')
       ]);
 
-      const appointments = (rawAppointments || []).map(app => {
-        let cleanNotes = app.notes_seance || '';
-        let resolvedTherapistId = app.therapist_id;
-        
-        if (cleanNotes.includes('||TH_ID:')) {
-          const match = cleanNotes.match(/\|\|TH_ID:([a-f0-9-]+)\|\|(.*)/s);
-          if (match) {
-            resolvedTherapistId = match[1];
-            cleanNotes = match[2];
-          }
-        }
-        
+      const appointments = (rawAppointments || []).map((app: any) => {
+        const meta = parseAppointmentNoteMetadata(app.notes_seance);
         return {
           ...app,
-          therapist_id: resolvedTherapistId,
-          notes_seance: cleanNotes
+          therapist_id: meta.therapistId || app.therapist_id,
+          pathology_id: meta.pathologyId,
+          notes_seance: meta.cleanText,
         };
       });
 
@@ -245,9 +243,9 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
     // PieChart: Care types (Motifs)
     const actsMap = new Map();
     rawData.appointments.filter(a => isDateInRange(a.date_heure, dateRange)).forEach(a => {
-      const rawAct = String(a.treatments?.motif || a.notes_seance || a.motif || 'Général')
-        .replace(/^\|\|TH_ID:[a-f0-9-]+\|\|/i, '')
-        .trim();
+      const rawAct = parseAppointmentNoteMetadata(
+        String(a.treatments?.motif || a.notes_seance || a.motif || 'Général')
+      ).cleanText || 'Général';
       const parts = rawAct.split(/\s*(?:\+|\/|&)\s*/).map(p => p.trim()).filter(Boolean);
       const actsToCount = parts.length > 0 ? parts : ['Général'];
       actsToCount.forEach(act => {
@@ -268,7 +266,12 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
 
     rawData.patients.forEach(p => {
       if (patientIdsWithAppointments.has(p.id)) {
-        let patho = p.pathologie ? p.pathologie.trim() : 'Non renseignée';
+        const pathoSummary = getActivePathologySummary(p, rawData.appointments, rawData.treatments);
+        const rawPatho =
+          pathoSummary.activePathologyName !== 'Non renseigné'
+            ? pathoSummary.activePathologyName
+            : p.pathologie;
+        let patho = rawPatho ? rawPatho.trim() : 'Non renseignée';
         patho = patho.charAt(0).toUpperCase() + patho.slice(1);
         pathologyMap.set(patho, (pathologyMap.get(patho) || 0) + 1);
       }
@@ -303,42 +306,32 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
     const nowLocalDate = new Date();
     
     rawData.patients.forEach(p => {
-      // Find all appointments for this patient
       const pAppts = rawData.appointments.filter(a => a.patient_id === p.id);
-      
-      // Filter into completed (statut === 'Effectué')
-      const completedAppts = pAppts.filter(a => a.statut === 'Effectué');
-      
-      // Filter into upcoming (date is in the future)
+      const pathoSummary = getActivePathologySummary(p, pAppts, rawData.treatments);
+      const completedAppts = pathoSummary.activePerformedAppointments;
+
       const upcomingAppts = pAppts.filter(a => {
-        const apptDate = new Date(a.date_heure);
+        if (a.statut === 'Annulé') return false;
+        const apptDate = parseClinicDate(a.date_heure);
         return apptDate >= nowLocalDate;
       });
 
-      const completedCount = completedAppts.length;
+      const completedCount = pathoSummary.activePerformedCount;
       const hasUpcoming = upcomingAppts.length > 0;
 
-      // Find the last completed appointment date; fallback to completed or some past appointment
       let lastApptDate: Date | null = null;
       if (completedAppts.length > 0) {
-        const sortedCompleted = [...completedAppts].sort((a, b) => new Date(b.date_heure).getTime() - new Date(a.date_heure).getTime());
-        lastApptDate = new Date(sortedCompleted[0].date_heure);
-      } else if (pAppts.length > 0) {
-        const pastAppts = pAppts.filter(a => new Date(a.date_heure) < nowLocalDate);
+        const sortedCompleted = [...completedAppts].sort((a, b) => parseClinicDate(b.date_heure).getTime() - parseClinicDate(a.date_heure).getTime());
+        lastApptDate = parseClinicDate(sortedCompleted[0].date_heure);
+      } else if (pathoSummary.activeAppointments.length > 0) {
+        const pastAppts = pathoSummary.activeAppointments.filter(a => a.statut !== 'Annulé' && parseClinicDate(a.date_heure) < nowLocalDate);
         if (pastAppts.length > 0) {
-          const sortedPast = [...pastAppts].sort((a, b) => new Date(b.date_heure).getTime() - new Date(a.date_heure).getTime());
-          lastApptDate = new Date(sortedPast[0].date_heure);
+          const sortedPast = [...pastAppts].sort((a, b) => parseClinicDate(b.date_heure).getTime() - parseClinicDate(a.date_heure).getTime());
+          lastApptDate = parseClinicDate(sortedPast[0].date_heure);
         }
       }
 
-      // Check if patient has prescribed sessions
-      let prescribedSessions = p.nombre_seances || 0;
-      
-      // Or in active treatments
-      const activeTreatments = rawData.treatments?.filter(t => t.patient_id === p.id && t.statut === 'En cours') || [];
-      if (activeTreatments.length > 0) {
-        prescribedSessions = activeTreatments[0].nombre_seances_prescrites || prescribedSessions;
-      }
+      const prescribedSessions = pathoSummary.activePrescribedCount;
 
       if (prescribedSessions > 0 && completedCount < prescribedSessions && !hasUpcoming) {
         attendanceAlerts.push({
@@ -449,7 +442,250 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
   }, [rawData.patients]);
 
   const [pieToggle, setPieToggle] = useState<'motifs' | 'pathologies'>('motifs');
+  const [sessionStatsGranularity, setSessionStatsGranularity] = useState<'day' | 'week'>('day');
+  const [sessionStatsDayRange, setSessionStatsDayRange] = useState<14 | 30>(14);
+  const [sessionStatsTherapist, setSessionStatsTherapist] = useState<string>('all');
   const [dashboardNotice, setDashboardNotice] = useState<string>('');
+
+  const quickSessionStats = useMemo(() => {
+    const clinicNow = getMoroccoNow();
+    const todayStart = new Date(
+      clinicNow.getFullYear(),
+      clinicNow.getMonth(),
+      clinicNow.getDate(),
+      0,
+      0,
+      0,
+      0
+    );
+
+    const toDayKey = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+        d.getDate()
+      ).padStart(2, '0')}`;
+
+    const getMondayOfWeek = (d: Date) => {
+      const copy = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0);
+      const day = copy.getDay();
+      const diff = day === 0 ? -6 : 1 - day;
+      copy.setDate(copy.getDate() + diff);
+      return copy;
+    };
+
+    const isPerformed = (statut?: string) =>
+      statut === 'Effectué' || statut === 'Impayé';
+
+    const scopedAppts = (rawData.appointments || []).filter((a) => {
+      if (a.statut === 'Annulé') return false;
+      if (sessionStatsTherapist !== 'all' && a.therapist_id !== sessionStatsTherapist) {
+        return false;
+      }
+      return true;
+    });
+
+    const dayBuckets = new Map<
+      string,
+      { performed: number; paid: number; unpaid: number; planned: number }
+    >();
+    const weekBuckets = new Map<
+      string,
+      { performed: number; paid: number; unpaid: number; planned: number }
+    >();
+
+    for (const appt of scopedAppts) {
+      if (!appt.date_heure) continue;
+      const d = parseClinicDate(appt.date_heure);
+      if (isNaN(d.getTime())) continue;
+
+      const dKey = toDayKey(d);
+      const wKey = toDayKey(getMondayOfWeek(d));
+
+      const dayEntry = dayBuckets.get(dKey) || {
+        performed: 0,
+        paid: 0,
+        unpaid: 0,
+        planned: 0,
+      };
+      const weekEntry = weekBuckets.get(wKey) || {
+        performed: 0,
+        paid: 0,
+        unpaid: 0,
+        planned: 0,
+      };
+
+      if (isPerformed(appt.statut)) {
+        dayEntry.performed += 1;
+        weekEntry.performed += 1;
+        if (appt.statut === 'Effectué') {
+          dayEntry.paid += 1;
+          weekEntry.paid += 1;
+        } else {
+          dayEntry.unpaid += 1;
+          weekEntry.unpaid += 1;
+        }
+      } else if (appt.statut !== 'En attente') {
+        dayEntry.planned += 1;
+        weekEntry.planned += 1;
+      }
+
+      dayBuckets.set(dKey, dayEntry);
+      weekBuckets.set(wKey, weekEntry);
+    }
+
+    const todayKey = toDayKey(todayStart);
+    const yesterdayDate = new Date(todayStart);
+    yesterdayDate.setDate(yesterdayDate.getDate() - 1);
+    const yesterdayKey = toDayKey(yesterdayDate);
+
+    const todayBucket = dayBuckets.get(todayKey) || {
+      performed: 0,
+      paid: 0,
+      unpaid: 0,
+      planned: 0,
+    };
+    const yesterdayBucket = dayBuckets.get(yesterdayKey) || {
+      performed: 0,
+      paid: 0,
+      unpaid: 0,
+      planned: 0,
+    };
+
+    const thisWeekStart = getMondayOfWeek(todayStart);
+    const thisWeekKey = toDayKey(thisWeekStart);
+    const lastWeekStart = new Date(thisWeekStart);
+    lastWeekStart.setDate(lastWeekStart.getDate() - 7);
+    const lastWeekKey = toDayKey(lastWeekStart);
+
+    const thisWeekBucket = weekBuckets.get(thisWeekKey) || {
+      performed: 0,
+      paid: 0,
+      unpaid: 0,
+      planned: 0,
+    };
+    const lastWeekBucket = weekBuckets.get(lastWeekKey) || {
+      performed: 0,
+      paid: 0,
+      unpaid: 0,
+      planned: 0,
+    };
+
+    // Build daily series (last 14 or 30 days)
+    const dailySeries = [];
+    for (let i = sessionStatsDayRange - 1; i >= 0; i--) {
+      const d = new Date(todayStart);
+      d.setDate(d.getDate() - i);
+      const key = toDayKey(d);
+      const bucket = dayBuckets.get(key) || {
+        performed: 0,
+        paid: 0,
+        unpaid: 0,
+        planned: 0,
+      };
+      const isToday = key === todayKey;
+      const isSunday = d.getDay() === 0;
+      const label =
+        sessionStatsDayRange === 14
+          ? d.toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric' })
+          : d.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit' });
+      const fullLabel = d.toLocaleDateString('fr-FR', {
+        weekday: 'long',
+        day: 'numeric',
+        month: 'long',
+      });
+
+      dailySeries.push({
+        key,
+        label,
+        fullLabel,
+        effectuees: bucket.performed,
+        reglees: bucket.paid,
+        impayees: bucket.unpaid,
+        prevues: bucket.planned,
+        isCurrent: isToday,
+        isSunday,
+      });
+    }
+
+    // Build weekly series (last 10 weeks)
+    const weeklySeries = [];
+    for (let w = 9; w >= 0; w--) {
+      const wStart = new Date(thisWeekStart);
+      wStart.setDate(wStart.getDate() - w * 7);
+      const wEnd = new Date(wStart);
+      wEnd.setDate(wEnd.getDate() + 6);
+      const key = toDayKey(wStart);
+      const bucket = weekBuckets.get(key) || {
+        performed: 0,
+        paid: 0,
+        unpaid: 0,
+        planned: 0,
+      };
+      const isCurrentWeek = key === thisWeekKey;
+      weeklySeries.push({
+        key,
+        label: isCurrentWeek
+          ? 'Cette sem.'
+          : `Sem. ${wStart.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit' })}`,
+        fullLabel: `Du ${wStart.toLocaleDateString('fr-FR', {
+          day: 'numeric',
+          month: 'short',
+        })} au ${wEnd.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}`,
+        effectuees: bucket.performed,
+        reglees: bucket.paid,
+        impayees: bucket.unpaid,
+        prevues: bucket.planned,
+        isCurrent: isCurrentWeek,
+        isSunday: false,
+      });
+    }
+
+    const workingDaysInRange = dailySeries.filter((d) => !d.isSunday);
+    const totalDailyRange = dailySeries.reduce((s, d) => s + d.effectuees, 0);
+    const avgPerWorkingDay =
+      workingDaysInRange.length > 0
+        ? Math.round((totalDailyRange / workingDaysInRange.length) * 10) / 10
+        : 0;
+
+    const totalWeeklyRange = weeklySeries.reduce((s, w) => s + w.effectuees, 0);
+    const activeWeeksCount = weeklySeries.filter((w) => w.effectuees > 0).length || 1;
+    const avgPerWeek = Math.round((totalWeeklyRange / activeWeeksCount) * 10) / 10;
+
+    const bestDay = dailySeries.reduce(
+      (best, cur) => (cur.effectuees > best.effectuees ? cur : best),
+      dailySeries[0] || { label: '-', fullLabel: '-', effectuees: 0 }
+    );
+    const bestWeek = weeklySeries.reduce(
+      (best, cur) => (cur.effectuees > best.effectuees ? cur : best),
+      weeklySeries[0] || { label: '-', fullLabel: '-', effectuees: 0 }
+    );
+
+    const dayDelta = todayBucket.performed - yesterdayBucket.performed;
+    const weekDelta = thisWeekBucket.performed - lastWeekBucket.performed;
+    const weekTrendPct =
+      lastWeekBucket.performed > 0
+        ? Math.round(((thisWeekBucket.performed - lastWeekBucket.performed) / lastWeekBucket.performed) * 100)
+        : null;
+
+    return {
+      todayPerformed: todayBucket.performed,
+      todayPlanned: todayBucket.planned,
+      yesterdayPerformed: yesterdayBucket.performed,
+      dayDelta,
+      thisWeekPerformed: thisWeekBucket.performed,
+      thisWeekPlanned: thisWeekBucket.planned,
+      lastWeekPerformed: lastWeekBucket.performed,
+      weekDelta,
+      weekTrendPct,
+      avgPerWorkingDay,
+      avgPerWeek,
+      totalDailyRange,
+      totalWeeklyRange,
+      bestDay,
+      bestWeek,
+      dailySeries,
+      weeklySeries,
+    };
+  }, [rawData.appointments, sessionStatsDayRange, sessionStatsTherapist]);
 
   const showDashboardNotice = (msg: string) => {
     setDashboardNotice(msg);
@@ -678,6 +914,316 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
           bgClass="bg-amber-50"
         />
       </div>
+
+      {/* 1.5. Module Statistiques Rapides : Séances effectuées par Jour & par Semaine */}
+      <Card className="border-0 shadow-sm overflow-hidden">
+        <CardHeader className="pb-3 border-b border-slate-100 bg-slate-50/40">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div>
+              <CardTitle className="text-base font-bold text-slate-900 flex items-center gap-2">
+                <div className="h-8 w-8 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                  <BarChart3 className="h-4 w-4" />
+                </div>
+                Statistiques Rapides — Séances effectuées (Jour &amp; Semaine)
+              </CardTitle>
+              <p className="text-xs text-slate-500 mt-1">
+                Pilotage en temps réel du rythme des séances réalisées au cabinet
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {rawData.therapists.length > 0 && (
+                <select
+                  value={sessionStatsTherapist}
+                  onChange={(e) => setSessionStatsTherapist(e.target.value)}
+                  className="text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 outline-none focus:ring-2 focus:ring-indigo-500"
+                >
+                  <option value="all">Tous les praticiens</option>
+                  {rawData.therapists.map((t: any) => (
+                    <option key={t.id} value={t.id}>
+                      {t.prenom} {t.nom}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {sessionStatsGranularity === 'day' && (
+                <div className="flex bg-slate-100 p-0.5 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setSessionStatsDayRange(14)}
+                    className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-all cursor-pointer ${
+                      sessionStatsDayRange === 14
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    14 j
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSessionStatsDayRange(30)}
+                    className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-all cursor-pointer ${
+                      sessionStatsDayRange === 30
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    30 j
+                  </button>
+                </div>
+              )}
+
+              <div className="flex bg-slate-100 p-1 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setSessionStatsGranularity('day')}
+                  className={`px-3 py-1 text-xs font-bold rounded-md transition-all cursor-pointer ${
+                    sessionStatsGranularity === 'day'
+                      ? 'bg-white text-indigo-600 shadow-xs'
+                      : 'text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  Par Jour
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSessionStatsGranularity('week')}
+                  className={`px-3 py-1 text-xs font-bold rounded-md transition-all cursor-pointer ${
+                    sessionStatsGranularity === 'week'
+                      ? 'bg-white text-indigo-600 shadow-xs'
+                      : 'text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  Par Semaine
+                </button>
+              </div>
+            </div>
+          </div>
+        </CardHeader>
+
+        <CardContent className="pt-5 space-y-5">
+          {/* Quick KPI strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 tabular-nums">
+            <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-100 space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-bold text-indigo-800 uppercase tracking-wider">
+                <span>Aujourd&apos;hui</span>
+                <CalendarDays className="h-3.5 w-3.5 text-indigo-500" />
+              </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-2xl font-black text-slate-900">
+                  {quickSessionStats.todayPerformed}
+                </span>
+                <span className="text-xs font-medium text-slate-600">
+                  effectuée{quickSessionStats.todayPerformed > 1 ? 's' : ''}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-slate-500 pt-0.5">
+                <span>Hier : {quickSessionStats.yesterdayPerformed}</span>
+                {quickSessionStats.todayPlanned > 0 ? (
+                  <span className="font-semibold text-indigo-700">
+                    +{quickSessionStats.todayPlanned} prévue{quickSessionStats.todayPlanned > 1 ? 's' : ''}
+                  </span>
+                ) : (
+                  <span
+                    className={`inline-flex items-center gap-0.5 font-bold ${
+                      quickSessionStats.dayDelta > 0
+                        ? 'text-emerald-600'
+                        : quickSessionStats.dayDelta < 0
+                        ? 'text-rose-600'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {quickSessionStats.dayDelta > 0 ? '+' : ''}
+                    {quickSessionStats.dayDelta} vs hier
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-100 space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-bold text-emerald-800 uppercase tracking-wider">
+                <span>Cette semaine</span>
+                {quickSessionStats.weekDelta >= 0 ? (
+                  <TrendingUp className="h-3.5 w-3.5 text-emerald-600" />
+                ) : (
+                  <TrendingDown className="h-3.5 w-3.5 text-rose-500" />
+                )}
+              </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-2xl font-black text-slate-900">
+                  {quickSessionStats.thisWeekPerformed}
+                </span>
+                <span className="text-xs font-medium text-slate-600">
+                  effectuée{quickSessionStats.thisWeekPerformed > 1 ? 's' : ''}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-slate-500 pt-0.5">
+                <span>Sem. préc. : {quickSessionStats.lastWeekPerformed}</span>
+                <span
+                  className={`font-bold ${
+                    quickSessionStats.weekDelta > 0
+                      ? 'text-emerald-700'
+                      : quickSessionStats.weekDelta < 0
+                      ? 'text-rose-600'
+                      : 'text-slate-500'
+                  }`}
+                >
+                  {quickSessionStats.weekDelta > 0 ? '+' : ''}
+                  {quickSessionStats.weekDelta}
+                  {quickSessionStats.weekTrendPct !== null
+                    ? ` (${quickSessionStats.weekTrendPct > 0 ? '+' : ''}${quickSessionStats.weekTrendPct}%)`
+                    : ''}
+                </span>
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-bold text-slate-600 uppercase tracking-wider">
+                <span>
+                  {sessionStatsGranularity === 'day'
+                    ? 'Moyenne / jour ouvré'
+                    : 'Moyenne / semaine'}
+                </span>
+                <Activity className="h-3.5 w-3.5 text-cyan-600" />
+              </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-2xl font-black text-slate-900">
+                  {sessionStatsGranularity === 'day'
+                    ? quickSessionStats.avgPerWorkingDay
+                    : quickSessionStats.avgPerWeek}
+                </span>
+                <span className="text-xs font-medium text-slate-500">
+                  séances / {sessionStatsGranularity === 'day' ? 'jour' : 'sem.'}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-500 pt-0.5">
+                Total période :{' '}
+                <strong className="text-slate-700">
+                  {sessionStatsGranularity === 'day'
+                    ? quickSessionStats.totalDailyRange
+                    : quickSessionStats.totalWeeklyRange}{' '}
+                  séances
+                </strong>
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-amber-50/60 border border-amber-100 space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-bold text-amber-800 uppercase tracking-wider">
+                <span>
+                  {sessionStatsGranularity === 'day'
+                    ? `Pic (${sessionStatsDayRange}j)`
+                    : 'Meilleure semaine'}
+                </span>
+                <BarChart3 className="h-3.5 w-3.5 text-amber-600" />
+              </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-2xl font-black text-slate-900">
+                  {sessionStatsGranularity === 'day'
+                    ? quickSessionStats.bestDay.effectuees
+                    : quickSessionStats.bestWeek.effectuees}
+                </span>
+                <span className="text-xs font-medium text-slate-600">séances</span>
+              </div>
+              <div className="text-[11px] text-slate-600 truncate pt-0.5 capitalize">
+                {sessionStatsGranularity === 'day'
+                  ? quickSessionStats.bestDay.fullLabel
+                  : quickSessionStats.bestWeek.fullLabel}
+              </div>
+            </div>
+          </div>
+
+          {/* Daily or Weekly BarChart */}
+          <div className="h-[240px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart
+                data={
+                  sessionStatsGranularity === 'day'
+                    ? quickSessionStats.dailySeries
+                    : quickSessionStats.weeklySeries
+                }
+                margin={{ top: 8, right: 12, left: -12, bottom: 4 }}
+              >
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                <XAxis
+                  dataKey="label"
+                  stroke="#94a3b8"
+                  fontSize={11}
+                  tickLine={false}
+                  axisLine={false}
+                  interval={sessionStatsGranularity === 'day' && sessionStatsDayRange === 30 ? 2 : 0}
+                />
+                <YAxis
+                  stroke="#94a3b8"
+                  fontSize={11}
+                  tickLine={false}
+                  axisLine={false}
+                  allowDecimals={false}
+                />
+                <Tooltip
+                  cursor={{ fill: '#f8fafc' }}
+                  content={({ active, payload }) => {
+                    if (!active || !payload || !payload.length) return null;
+                    const item = payload[0].payload;
+                    return (
+                      <div className="bg-white rounded-xl border border-slate-200 shadow-lg p-3 text-xs space-y-1">
+                        <p className="font-bold text-slate-900 capitalize">{item.fullLabel}</p>
+                        <p className="font-black text-indigo-600 text-sm">
+                          {item.effectuees} séance{item.effectuees > 1 ? 's' : ''} effectuée
+                          {item.effectuees > 1 ? 's' : ''}
+                        </p>
+                        <div className="text-[11px] text-slate-500 space-y-0.5 pt-1 border-t border-slate-100">
+                          <div>• Réglées : {item.reglees}</div>
+                          {item.impayees > 0 && (
+                            <div className="text-rose-600">• À encaisser (Impayé) : {item.impayees}</div>
+                          )}
+                          {item.prevues > 0 && (
+                            <div className="text-cyan-700">• Prévues / confirmées : {item.prevues}</div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  }}
+                />
+                <Bar dataKey="effectuees" radius={[6, 6, 0, 0]} maxBarSize={36}>
+                  {(sessionStatsGranularity === 'day'
+                    ? quickSessionStats.dailySeries
+                    : quickSessionStats.weeklySeries
+                  ).map((entry) => (
+                    <Cell
+                      key={entry.key}
+                      fill={
+                        entry.isCurrent
+                          ? '#10b981'
+                          : entry.effectuees > 0
+                          ? '#6366f1'
+                          : '#e2e8f0'
+                      }
+                    />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 pt-1 border-t border-slate-100">
+            <div className="flex items-center gap-4">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-xs bg-emerald-500 inline-block" />
+                {sessionStatsGranularity === 'day' ? "Aujourd'hui" : 'Semaine en cours'}
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-xs bg-indigo-500 inline-block" />
+                Séances effectuées (réglées + en attente)
+              </span>
+            </div>
+            <span>
+              {quickSessionStats.thisWeekPlanned > 0
+                ? `${quickSessionStats.thisWeekPlanned} séance(s) encore prévue(s) cette semaine`
+                : 'Aucune autre séance planifiée cette semaine'}
+            </span>
+          </div>
+        </CardContent>
+      </Card>
 
       {/* 2. Graphiques Interactifs */}
       <div className="grid gap-4 grid-cols-1 lg:grid-cols-3">

@@ -65,6 +65,12 @@ import {
 import { openPatientDossier } from '../lib/patientNavigation';
 import { resolveOrBindCollaboratorSession, canManageSessionCounts } from '../lib/teamUtils';
 import { DualMotifSelector } from '../components/motifs/DualMotifSelector';
+import {
+  parseAppointmentNoteMetadata,
+  buildAppointmentNoteWithMetadata,
+  getActivePathologySummary,
+  savePathologiesToPatientNotes,
+} from '../lib/pathologyUtils';
 
 const STANDARD_MOTIFS_LOWER = new Set(
   [
@@ -171,19 +177,10 @@ interface PlayerSummary {
 
 function cleanAppointmentNote(rawNote?: string | null): {
   therapistId: string | null;
+  pathologyId: string | null;
   cleanText: string;
 } {
-  const raw = rawNote || '';
-  if (raw.includes('||TH_ID:')) {
-    const match = raw.match(/\|\|TH_ID:([a-f0-9-]+)\|\|(.*)/s);
-    if (match) {
-      return {
-        therapistId: match[1],
-        cleanText: (match[2] || '').trim(),
-      };
-    }
-  }
-  return { therapistId: null, cleanText: raw.trim() };
+  return parseAppointmentNoteMetadata(rawNote);
 }
 
 /**
@@ -629,10 +626,11 @@ export function ClubPortal() {
       ]);
 
       const cleanedAppts = rawAppts.map((app: any) => {
-        const { therapistId, cleanText } = cleanAppointmentNote(app.notes_seance);
+        const { therapistId, pathologyId, cleanText } = cleanAppointmentNote(app.notes_seance);
         return {
           ...app,
           therapist_id: therapistId || app.therapist_id || null,
+          pathology_id: pathologyId,
           notes_seance: cleanText,
         };
       });
@@ -678,10 +676,13 @@ export function ClubPortal() {
           .filter((b) => b.patient_id === pat.id)
           .sort((a, b) => getBillDate(b).getTime() - getBillDate(a).getTime());
 
-        // Performed sessions include BOTH 'Effectué' (paid) and 'Impayé' (performed & awaiting club settlement)
-        const performedAppts = patAppts.filter((a) => isPerformedSessionStatus(a.statut));
+        const pathoSummary = getActivePathologySummary(pat, patAppts, patTreatments);
+
+        // Performed sessions for the ACTIVE pathology include BOTH 'Effectué' and 'Impayé'
+        const performedAppts = pathoSummary.activePerformedAppointments;
         const paidSessionsCount = performedAppts.filter(
-          (a) => String(a.statut || '').trim().toLowerCase() === 'effectué' ||
+          (a) =>
+            String(a.statut || '').trim().toLowerCase() === 'effectué' ||
             String(a.statut || '').trim().toLowerCase() === 'effectue'
         ).length;
         const unpaidSessionsCount = performedAppts.length - paidSessionsCount;
@@ -700,25 +701,14 @@ export function ClubPortal() {
               parseClinicDate(a.date_heure).getTime() - parseClinicDate(b.date_heure).getTime()
           );
 
-        // Prescribed sessions: active treatment prescription OR sum of treatments OR `patients.nombre_seances` / `forfait_seances`
-        const activeTreatRows = patTreatments.filter(
+        const activeTreatRows = pathoSummary.episodes.filter(
           (t) => String(t.statut || '').toLowerCase() === 'en cours'
         );
-        const prescribedFromTreatments =
-          activeTreatRows.length > 0
-            ? activeTreatRows.reduce(
-                (sum, t) => sum + (Number(t.nombre_seances_prescrites) || 0),
-                0
-              )
-            : patTreatments.reduce(
-                (sum, t) => sum + (Number(t.nombre_seances_prescrites) || 0),
-                0
-              );
 
         const prescribedSessions =
-          prescribedFromTreatments > 0
-            ? prescribedFromTreatments
-            : Number(pat.nombre_seances) || Number(pat.forfait_seances) || 0;
+          pathoSummary.activePrescribedCount > 0
+            ? pathoSummary.activePrescribedCount
+            : Number(pat.forfait_seances) || 0;
 
         const completedSessions = performedAppts.length;
         const remainingSessions =
@@ -735,14 +725,15 @@ export function ClubPortal() {
             ? 100
             : 0;
 
-        // Build Treatment Breakdown from BOTH performed/scheduled appointments (`notes_seance`) AND `treatments` table
+        // Build Treatment Breakdown from active pathology appointments (`notes_seance`) AND active episode
         const actCounter = new Map<string, { display: string; count: number }>();
 
-        // Count from performed sessions first (real care delivered)
         const apptsForActs =
           performedAppts.length > 0
             ? performedAppts
-            : patAppts.filter((a) => !isCancelledSessionStatus(a.statut) && !isPendingDemand(a));
+            : pathoSummary.activeAppointments.filter(
+                (a) => !isCancelledSessionStatus(a.statut) && !isPendingDemand(a)
+              );
 
         for (const app of apptsForActs) {
           const actLabel = extractSessionActLabel(app.notes_seance || '');
@@ -756,17 +747,12 @@ export function ClubPortal() {
           }
         }
 
-        // Also ensure any explicit `treatments.motif` is represented
-        for (const tr of patTreatments) {
-          const trMotif = String(tr.motif || '').trim();
-          if (!trMotif) continue;
-          const key = trMotif.toLowerCase();
-          if (!actCounter.has(key)) {
-            actCounter.set(key, {
-              display: trMotif,
-              count: Number(tr.nombre_seances_prescrites) || 1,
-            });
-          }
+        // Also ensure active episode motif appears if no detailed acts recorded yet
+        if (actCounter.size === 0 && pathoSummary.activeEpisode?.motif) {
+          actCounter.set(pathoSummary.activeEpisode.motif.toLowerCase(), {
+            display: pathoSummary.activeEpisode.motif,
+            count: pathoSummary.activeEpisode.nombre_seances_prescrites || 1,
+          });
         }
 
         const totalActCount = Array.from(actCounter.values()).reduce((s, x) => s + x.count, 0);
@@ -841,7 +827,12 @@ export function ClubPortal() {
           fullName: `${pat.nom || ''} ${pat.prenom || ''}`.trim() || 'Joueur sans nom',
           telephone: pat.telephone || '',
           dateNaissance: pat.date_naissance || null,
-          pathologie: normalizePathologieLabel(pat.pathologie),
+          pathologie:
+            normalizePathologieLabel(
+              pathoSummary.activePathologyName !== 'Non renseigné'
+                ? pathoSummary.activePathologyName
+                : pat.pathologie
+            ) || normalizePathologieLabel(pat.pathologie),
           cleanAtcd: normalizeAtcdLabel(mutInfo.cleanAtcd),
           organismeMutuelle: mutInfo.isMutualiste ? mutInfo.organisme || 'Mutuelle' : '',
           prescribedSessions,
@@ -853,7 +844,7 @@ export function ClubPortal() {
           upcomingSessions: upcomingAppts.length,
           cancelledSessions: cancelledAppts.length,
           progressPercent,
-          treatments: patTreatments,
+          treatments: pathoSummary.episodes,
           treatmentBreakdown,
           activeTreatmentMotifs: activeMotifs,
           appointments: patAppts,
@@ -1133,28 +1124,46 @@ export function ClubPortal() {
 
       if (patErr) throw patErr;
 
+      const patObj = clubPatients.find((p) => p.id === playerForSessionsEdit.id);
+      const patAppts = clubAppointments.filter((a) => a.patient_id === playerForSessionsEdit.id);
       const patTrs = clubTreatments.filter((t) => t.patient_id === playerForSessionsEdit.id);
-      const activeTr =
-        patTrs.find((t) => String(t.statut || '').toLowerCase() === 'en cours') ||
-        (patTrs.length === 1 ? patTrs[0] : null);
+      const summary = getActivePathologySummary(patObj || playerForSessionsEdit, patAppts, patTrs);
+      const activeEp = summary.activeEpisode;
 
-      if (activeTr?.id) {
+      if (activeEp && activeEp.source === 'treatments') {
         const { error: trErr } = await supabase
           .from('treatments')
           .update({ nombre_seances_prescrites: parsed })
-          .eq('id', activeTr.id);
+          .eq('id', activeEp.id);
         if (!trErr) {
           setClubTreatments((prev) =>
             prev.map((t) =>
-              t.id === activeTr.id ? { ...t, nombre_seances_prescrites: parsed } : t
+              t.id === activeEp.id ? { ...t, nombre_seances_prescrites: parsed } : t
             )
           );
         }
       }
 
+      let nextNotesPayload: string | undefined;
+      if (summary.episodes.some((ep) => ep.source !== 'patient_legacy') && activeEp) {
+        const updatedEpisodes = summary.episodes.map((ep) =>
+          ep.id === activeEp.id ? { ...ep, nombre_seances_prescrites: parsed } : ep
+        );
+        const saved = await savePathologiesToPatientNotes(playerForSessionsEdit.id, updatedEpisodes);
+        if (saved.success) {
+          nextNotesPayload = saved.notesPayload;
+        }
+      }
+
       setClubPatients((prev) =>
         prev.map((p) =>
-          p.id === playerForSessionsEdit.id ? { ...p, nombre_seances: parsed } : p
+          p.id === playerForSessionsEdit.id
+            ? {
+                ...p,
+                nombre_seances: parsed,
+                ...(nextNotesPayload ? { notes_antecedents: nextNotesPayload } : {}),
+              }
+            : p
         )
       );
       setPlayerForSessionsEdit(null);
@@ -1215,9 +1224,11 @@ export function ClubPortal() {
       const effectiveTargets = targetAppts.length > 0 ? targetAppts : [apptForMotifEdit];
 
       for (const target of effectiveTargets) {
-        const dbNotes = target.therapist_id
-          ? `||TH_ID:${target.therapist_id}||${trimmed}`
-          : trimmed;
+        const dbNotes = buildAppointmentNoteWithMetadata({
+          text: trimmed,
+          therapistId: target.therapist_id || null,
+          pathologyId: target.pathology_id || null,
+        });
 
         const { error: updErr } = await supabase
           .from('appointments')

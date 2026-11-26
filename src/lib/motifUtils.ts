@@ -37,9 +37,10 @@ export const QUICK_MOTIFS: string[] = [
  */
 export function splitMotifs(value: string | null | undefined): string[] {
   if (!value) return [];
-  // Clean off therapist metadata tags if any
+  // Clean off therapist and pathology metadata tags if any
   const cleaned = String(value)
-    .replace(/^\|\|TH_ID:[a-f0-9-]+\|\|/i, '')
+    .replace(/\|\|TH_ID:[a-f0-9-]+\|\|/gi, '')
+    .replace(/\|\|PATHO:[a-zA-Z0-9_-]+\|\|/gi, '')
     .trim();
   if (!cleaned) return [];
 

@@ -5,6 +5,7 @@ import * as XLSX from 'xlsx';
 import { formatMoney, getBillDate, isPaidBillingStatus, isUnpaidBillingStatus, roundMoney, sumMoney } from './financeUtils';
 import { parseClinicDate } from './timeUtils';
 import { parsePatientMutuelle } from './mutuelleUtils';
+import { getActivePathologySummary } from './pathologyUtils';
 
 export const DOC_TEMPLATE_PREFIX = '__doc_templates:';
 export const INV_REFS_PREFIX = '__inv_refs:';
@@ -684,14 +685,11 @@ export function sanitizePdfText(input: unknown): string {
 
 function stripAppointmentSystemTags(notes: unknown): string {
   if (typeof notes !== 'string' || !notes) return '';
-  let clean = notes;
-  if (clean.includes('||TH_ID:')) {
-    const m = clean.match(/\|\|TH_ID:([a-f0-9-]+)\|\|(.*)/s);
-    if (m) {
-      clean = m[2];
-    }
-  }
-  return clean.replace(/\[DEMANDE[^\]]*\]/gi, '').trim();
+  return notes
+    .replace(/\|\|TH_ID:[a-f0-9-]+\|\|/gi, '')
+    .replace(/\|\|PATHO:[a-zA-Z0-9_-]+\|\|/gi, '')
+    .replace(/\[DEMANDE[^\]]*\]/gi, '')
+    .trim();
 }
 
 function renderPdfHeader(
@@ -1528,24 +1526,33 @@ export function exportCareCalendarPDF(
 
   let curY = renderPdfHeader(doc, config, cal.documentTitle || 'CALENDRIER DE SOINS', subMeta);
 
+  const pathoSummary = getActivePathologySummary(patient, appointments, treatments);
+
   const treatmentRightLines: string[] = [];
   if (cal.showTreatmentSummary) {
-    const activeTr = treatments.find((t) => t.statut === 'En cours') || treatments[0];
-    const prescribed = activeTr?.nombre_seances_prescrites || patient?.nombre_seances || 0;
+    const activeEp = pathoSummary.activeEpisode;
+    const prescribed = pathoSummary.activePrescribedCount || patient?.nombre_seances || 0;
     if (prescribed > 0) {
       treatmentRightLines.push(`Séances prescrites : ${prescribed}`);
     }
-    if (activeTr?.motif || patient?.pathologie) {
-      treatmentRightLines.push(`Motif : ${activeTr?.motif || patient?.pathologie}`);
+    const displayMotif =
+      pathoSummary.activePathologyName !== 'Non renseigné'
+        ? pathoSummary.activePathologyName
+        : activeEp?.motif || patient?.pathologie;
+    if (displayMotif) {
+      treatmentRightLines.push(`Motif : ${displayMotif}`);
     }
-    if (activeTr?.medecin_prescripteur) {
-      treatmentRightLines.push(`Prescripteur : ${activeTr.medecin_prescripteur}`);
+    if (activeEp?.medecin_prescripteur) {
+      treatmentRightLines.push(`Prescripteur : ${activeEp.medecin_prescripteur}`);
     }
   }
 
   curY = renderPatientCardPdf(doc, config, patient, curY, treatmentRightLines);
 
-  const filteredAppts = appointments
+  const scopedAppointments =
+    pathoSummary.episodes.length > 1 ? pathoSummary.activeAppointments : appointments;
+
+  const filteredAppts = scopedAppointments
     .filter((a) => {
       if (a.statut === 'Annulé') return false;
       if (cal.includePlannedSessions) {

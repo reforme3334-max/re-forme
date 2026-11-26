@@ -25,6 +25,11 @@ import {
   getBillingDisplayReference,
   exportPatientReceiptPDF,
 } from '../lib/documentTemplates';
+import {
+  parseAppointmentNoteMetadata,
+  buildAppointmentNoteWithMetadata,
+  getActivePathologySummary,
+} from '../lib/pathologyUtils';
 
 export function PatientPortal() {
   const [patient, setPatient] = useState<any>(null);
@@ -316,22 +321,13 @@ export function PatientPortal() {
 
       let loadedAppts: any[] = [];
       if (appts) {
-        loadedAppts = appts.map(app => {
-          let cleanNotes = app.notes_seance || '';
-          let resolvedTherapistId = app.therapist_id;
-          
-          if (cleanNotes.includes('||TH_ID:')) {
-            const match = cleanNotes.match(/\|\|TH_ID:([a-f0-9-]+)\|\|(.*)/s);
-            if (match) {
-              resolvedTherapistId = match[1];
-              cleanNotes = match[2];
-            }
-          }
-          
+        loadedAppts = appts.map((app: any) => {
+          const meta = parseAppointmentNoteMetadata(app.notes_seance);
           return {
             ...app,
-            therapist_id: resolvedTherapistId,
-            notes_seance: cleanNotes
+            therapist_id: meta.therapistId || app.therapist_id,
+            pathology_id: meta.pathologyId,
+            notes_seance: meta.cleanText,
           };
         });
         setAppointments(loadedAppts);
@@ -543,7 +539,11 @@ export function PatientPortal() {
     setRescheduleLoading(true);
     try {
       const origDateStr = selectedApptToReschedule.date_heure;
-      const notesFormatted = `[DEMANDE_REPORT] Date souhaitée: ${newRescheduleDate} à ${newRescheduleTime} | Motif: ${rescheduleMotif || 'Empêchement'} || Initial: ${origDateStr}`;
+      const notesFormatted = buildAppointmentNoteWithMetadata({
+        text: `[DEMANDE_REPORT] Date souhaitée: ${newRescheduleDate} à ${newRescheduleTime} | Motif: ${rescheduleMotif || 'Empêchement'} || Initial: ${origDateStr}`,
+        therapistId: selectedApptToReschedule.therapist_id || null,
+        pathologyId: selectedApptToReschedule.pathology_id || null,
+      });
 
       const { error } = await supabase
         .from('appointments')
@@ -1563,7 +1563,13 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                       </p>
                     )}
                     <p className="text-sm text-slate-800 mb-1">
-                      <span className="font-medium text-slate-600">Pathologie :</span> {patient.pathologie || 'Non renseignée'}
+                      <span className="font-medium text-slate-600">Pathologie :</span>{' '}
+                      {(() => {
+                        const summary = getActivePathologySummary(patient, appointments);
+                        return summary.activePathologyName !== 'Non renseigné'
+                          ? summary.activePathologyName
+                          : patient.pathologie || 'Non renseignée';
+                      })()}
                     </p>
                     <p className="text-sm text-slate-800">
                       <span className="font-medium text-slate-600">Antécédents :</span> {mutuelleInfo.cleanAtcd || 'Aucun antécédent particulier'}

@@ -33,6 +33,16 @@ import {
 import { DocumentTemplateEditor } from '../components/settings/DocumentTemplateEditor';
 import { DualMotifSelector } from '../components/motifs/DualMotifSelector';
 import { STANDARD_MOTIFS } from '../lib/motifUtils';
+import { NewPathologyModal } from '../components/patients/NewPathologyModal';
+import {
+  parseAppointmentNoteMetadata,
+  buildAppointmentNoteWithMetadata,
+  resolvePatientPathologies,
+  getAppointmentsForEpisode,
+  getActivePathologySummary,
+  savePathologiesToPatientNotes,
+  PatientPathologyEpisode,
+} from '../lib/pathologyUtils';
 
 interface PatientDetailProps {
   patientId?: string;
@@ -106,6 +116,8 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
   const [newAppointmentMessage, setNewAppointmentMessage] = useState({ type: '', text: '' });
   const [therapists, setTherapists] = useState<any[]>([]);
   const [newAppointmentTherapist, setNewAppointmentTherapist] = useState('');
+  const [newAppointmentPathologyId, setNewAppointmentPathologyId] = useState('');
+  const [isNewPathologyModalOpen, setIsNewPathologyModalOpen] = useState(false);
 
   // New & Edit Treatment Modal State
   const [isNewTreatmentModalOpen, setIsNewTreatmentModalOpen] = useState(false);
@@ -145,6 +157,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
   const [editAppTime, setEditAppTime] = useState('');
   const [editAppMotif, setEditAppMotif] = useState('');
   const [editAppTherapist, setEditAppTherapist] = useState('');
+  const [editAppPathologyId, setEditAppPathologyId] = useState('');
   const [showEditAppMotifDropdown, setShowEditAppMotifDropdown] = useState(false);
   const [editAppLoading, setEditAppLoading] = useState(false);
 
@@ -388,21 +401,12 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       
     if (apptData) {
       const mappedAppts = apptData.map(app => {
-        let cleanNotes = app.notes_seance || '';
-        let resolvedTherapistId = app.therapist_id;
-        
-        if (cleanNotes.includes('||TH_ID:')) {
-          const match = cleanNotes.match(/\|\|TH_ID:([a-f0-9-]+)\|\|(.*)/s);
-          if (match) {
-            resolvedTherapistId = match[1];
-            cleanNotes = match[2];
-          }
-        }
-        
+        const meta = parseAppointmentNoteMetadata(app.notes_seance);
         return {
           ...app,
-          therapist_id: resolvedTherapistId,
-          notes_seance: cleanNotes
+          therapist_id: meta.therapistId || app.therapist_id,
+          pathology_id: meta.pathologyId || null,
+          notes_seance: meta.cleanText,
         };
       });
       setAppointments(mappedAppts);
@@ -466,28 +470,34 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
     }
   };
 
-  // Calculate session progression based on actual performed appointments ('Effectué' + 'Impayé')
+  // Calculate pathology episodes & session progression scoped specifically to the active pathology
+  const pathologySummary = useMemo(
+    () => getActivePathologySummary(patient, appointments, treatments),
+    [patient, appointments, treatments]
+  );
+
+  const allPathologies = pathologySummary.episodes;
+  const activePathologyEpisode = pathologySummary.activeEpisode;
+  const previousPathologies = pathologySummary.previousEpisodes;
+
   const activeTreatment = useMemo(() => {
-    const activeTreatmentData = treatments.find(t => t.statut === 'En cours') || treatments[0];
-    const performedAppts = appointments.filter(
-      a => a.statut === 'Effectué' || a.statut === 'Impayé'
-    );
-    const seances_effectuees = performedAppts.length;
+    const activePerformedAppts = pathologySummary.activePerformedAppointments;
     const latestActMotif =
-      performedAppts.find(a => a.notes_seance && !/^\d+([.,]\d+)?$/.test(a.notes_seance.trim()))
-        ?.notes_seance || '';
+      activePerformedAppts.find(
+        a => a.notes_seance && !/^\d+([.,]\d+)?$/.test(String(a.notes_seance).trim())
+      )?.notes_seance || '';
 
     return {
       motif:
-        activeTreatmentData?.motif ||
+        pathologySummary.activeEpisode?.motif ||
         patient?.pathologie ||
         latestActMotif ||
         'Non renseigné',
-      medecin_prescripteur: activeTreatmentData?.medecin_prescripteur || '',
-      seances_prescrites: activeTreatmentData?.nombre_seances_prescrites || patient?.nombre_seances || 0,
-      seances_effectuees: seances_effectuees,
+      medecin_prescripteur: pathologySummary.activeEpisode?.medecin_prescripteur || '',
+      seances_prescrites: pathologySummary.activePrescribedCount,
+      seances_effectuees: pathologySummary.activePerformedCount,
     };
-  }, [appointments, treatments, patient]);
+  }, [pathologySummary, patient]);
 
   const age = useMemo(() => {
     if (!patient?.date_naissance) return null;
@@ -683,15 +693,25 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       if (!error) {
         setPatient((prev: any) => (prev ? { ...prev, nombre_seances: parsed } : prev));
 
-        const activeTr = treatments.find(t => t.statut === 'En cours') || (treatments.length === 1 ? treatments[0] : null);
-        if (activeTr?.id) {
-          const { error: trErr } = await supabase
-            .from('treatments')
-            .update({ nombre_seances_prescrites: parsed })
-            .eq('id', activeTr.id);
-          if (!trErr) {
-            setTreatments(prev =>
-              prev.map(t => (t.id === activeTr.id ? { ...t, nombre_seances_prescrites: parsed } : t))
+        const activeEp = activePathologyEpisode;
+        if (activeEp?.id && activeEp.id !== 'legacy') {
+          try {
+            await supabase
+              .from('treatments')
+              .update({ nombre_seances_prescrites: parsed })
+              .eq('id', activeEp.id);
+          } catch {}
+          setTreatments(prev =>
+            prev.map(t => (t.id === activeEp.id ? { ...t, nombre_seances_prescrites: parsed } : t))
+          );
+
+          const updatedEpisodes = allPathologies.map(ep =>
+            ep.id === activeEp.id ? { ...ep, nombre_seances_prescrites: parsed } : ep
+          );
+          const saved = await savePathologiesToPatientNotes(patientId, updatedEpisodes);
+          if (saved.notesPayload) {
+            setPatient((prev: any) =>
+              prev ? { ...prev, nombre_seances: parsed, notes_antecedents: saved.notesPayload } : prev
             );
           }
         }
@@ -759,7 +779,11 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
 
     try {
       const originalApp = appointments.find(app => app.id === selectedAppointmentId);
-      const dbNotes = originalApp?.therapist_id ? `||TH_ID:${originalApp.therapist_id}||${noteContent}` : noteContent;
+      const dbNotes = buildAppointmentNoteWithMetadata({
+        text: noteContent,
+        therapistId: originalApp?.therapist_id || null,
+        pathologyId: originalApp?.pathology_id || null,
+      });
 
       const { error } = await supabase
         .from('appointments')
@@ -852,21 +876,30 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       setEditPatientMessage({ type: 'error', text: error.message });
     } else {
       if (canEditSessionCount && parsedNbSeances !== null) {
-        const activeTr =
-          treatments.find(t => t.statut === 'En cours') ||
-          (treatments.length === 1 ? treatments[0] : null);
-        if (activeTr?.id) {
-          const { error: trErr } = await supabase
-            .from('treatments')
-            .update({ nombre_seances_prescrites: parsedNbSeances })
-            .eq('id', activeTr.id);
-          if (!trErr) {
-            setTreatments(prev =>
-              prev.map(t =>
-                t.id === activeTr.id ? { ...t, nombre_seances_prescrites: parsedNbSeances } : t
-              )
-            );
-          }
+        const activeEp = activePathologyEpisode;
+        if (activeEp?.id && activeEp.id !== 'legacy') {
+          try {
+            await supabase
+              .from('treatments')
+              .update({
+                nombre_seances_prescrites: parsedNbSeances,
+                motif: editPatientData.pathologie || activeEp.motif,
+              })
+              .eq('id', activeEp.id);
+          } catch {}
+          setTreatments(prev =>
+            prev.map(t =>
+              t.id === activeEp.id
+                ? { ...t, nombre_seances_prescrites: parsedNbSeances, motif: editPatientData.pathologie || t.motif }
+                : t
+            )
+          );
+          const updatedEps = allPathologies.map(ep =>
+            ep.id === activeEp.id
+              ? { ...ep, nombre_seances_prescrites: parsedNbSeances, motif: editPatientData.pathologie || ep.motif }
+              : ep
+          );
+          await savePathologiesToPatientNotes(patientId!, updatedEps);
         }
       }
 
@@ -890,24 +923,45 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       ? Math.max(1, Number(newTreatmentData.nombre_seances_prescrites) || 1)
       : Math.max(1, Number(patient?.nombre_seances) || 10);
 
-    const { error } = await supabase
-      .from('treatments')
-      .insert([{
-        patient_id: patientId,
-        ...newTreatmentData,
-        nombre_seances_prescrites: effectiveNewSeances,
-      }]);
+    try {
+      await supabase
+        .from('treatments')
+        .insert([{
+          patient_id: patientId,
+          ...newTreatmentData,
+          nombre_seances_prescrites: effectiveNewSeances,
+        }]);
+    } catch {}
+
+    const newEp: PatientPathologyEpisode = {
+      id: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `patho_${Date.now()}`,
+      motif: newTreatmentData.motif,
+      nombre_seances_prescrites: effectiveNewSeances,
+      date_debut: newTreatmentData.date_debut || getMoroccoTodayStr(),
+      started_at: new Date().toISOString(),
+      medecin_prescripteur: newTreatmentData.medecin_prescripteur || '',
+      statut: newTreatmentData.statut === 'Terminé' ? 'Terminé' : 'En cours',
+      created_at: new Date().toISOString(),
+      source: 'notes_antecedents',
+    };
+
+    const existingReal = allPathologies.map(ep =>
+      ep.source === 'patient_legacy'
+        ? { ...ep, id: `legacy_${Date.now()}`, source: 'notes_antecedents' as const }
+        : ep
+    );
+    const updatedList = [newEp, ...existingReal];
+    const saved = await savePathologiesToPatientNotes(patientId!, updatedList);
 
     setNewTreatmentLoading(false);
-    if (error) {
-      setNewTreatmentMessage({ type: 'error', text: error.message });
+    if (!saved.success) {
+      setNewTreatmentMessage({ type: 'error', text: saved.error || 'Erreur lors de la sauvegarde.' });
     } else {
+      const patUpd: Record<string, any> = { pathologie: newTreatmentData.motif };
       if (canEditSessionCount) {
-        await supabase
-          .from('patients')
-          .update({ nombre_seances: effectiveNewSeances })
-          .eq('id', patientId);
+        patUpd.nombre_seances = effectiveNewSeances;
       }
+      await supabase.from('patients').update(patUpd).eq('id', patientId);
 
       setNewTreatmentMessage({ type: 'success', text: 'Traitement ajouté avec succès' });
       fetchPatientDetails();
@@ -916,12 +970,12 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
         setNewTreatmentData({
           motif: '',
           nombre_seances_prescrites: 10,
-          date_debut: new Date().toISOString().split('T')[0],
+          date_debut: getMoroccoTodayStr(),
           medecin_prescripteur: '',
           statut: 'En cours'
         });
         setNewTreatmentMessage({ type: '', text: '' });
-      }, 1500);
+      }, 1200);
     }
   };
 
@@ -955,22 +1009,45 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       payload.nombre_seances_prescrites = parsedSeances;
     }
 
-    const { error } = await supabase
-      .from('treatments')
-      .update(payload)
-      .eq('id', treatmentToEdit.id);
+    if (treatmentToEdit.id !== 'legacy') {
+      try {
+        await supabase
+          .from('treatments')
+          .update(payload)
+          .eq('id', treatmentToEdit.id);
+      } catch {}
+    }
+
+    const updatedEps = allPathologies.map((ep) =>
+      ep.id === treatmentToEdit.id
+        ? {
+            ...ep,
+            motif: treatmentToEdit.motif,
+            date_debut: treatmentToEdit.date_debut || ep.date_debut,
+            medecin_prescripteur: treatmentToEdit.medecin_prescripteur,
+            statut: (treatmentToEdit.statut === 'Terminé' ? 'Terminé' : 'En cours') as 'En cours' | 'Terminé',
+            nombre_seances_prescrites: canEditSessionCount
+              ? parsedSeances
+              : ep.nombre_seances_prescrites,
+            source: ep.source === 'patient_legacy' ? ('notes_antecedents' as const) : ep.source,
+          }
+        : ep
+    );
+
+    const saved = await savePathologiesToPatientNotes(patientId!, updatedEps);
 
     setEditTreatmentLoading(false);
-    if (error) {
-      setEditTreatmentMessage({ type: 'error', text: error.message });
+    if (!saved.success) {
+      setEditTreatmentMessage({ type: 'error', text: saved.error || 'Erreur lors de la mise à jour.' });
     } else {
-      if (canEditSessionCount && (payload.statut === 'En cours' || treatments.length === 1)) {
-        await supabase
-          .from('patients')
-          .update({ nombre_seances: parsedSeances })
-          .eq('id', patientId);
+      if (payload.statut === 'En cours' || allPathologies.length === 1) {
+        const patUpd: Record<string, any> = { pathologie: treatmentToEdit.motif };
+        if (canEditSessionCount) {
+          patUpd.nombre_seances = parsedSeances;
+        }
+        await supabase.from('patients').update(patUpd).eq('id', patientId);
       }
-      setEditTreatmentMessage({ type: 'success', text: 'Traitement mis à jour avec succès' });
+      setEditTreatmentMessage({ type: 'success', text: 'Pathologie mise à jour avec succès' });
       await fetchPatientDetails();
       setTimeout(() => {
         setIsEditTreatmentModalOpen(false);
@@ -987,14 +1064,13 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
     const dd = String(parsed.getDate()).padStart(2, '0');
     const hh = String(parsed.getHours()).padStart(2, '0');
     const min = String(parsed.getMinutes()).padStart(2, '0');
-    const cleanMotif = String(app.notes_seance || '')
-      .replace(/^\|\|TH_ID:[a-f0-9-]+\|\|/i, '')
-      .trim();
+    const meta = parseAppointmentNoteMetadata(app.notes_seance);
     setAppointmentToEdit(app);
     setEditAppDate(`${yyyy}-${mm}-${dd}`);
     setEditAppTime(`${hh}:${min}`);
-    setEditAppMotif(cleanMotif || 'Séance de Suivi');
+    setEditAppMotif(meta.cleanText || 'Séance de Suivi');
     setEditAppTherapist(app.therapist_id || '');
+    setEditAppPathologyId(app.pathology_id || meta.pathologyId || '');
     setShowEditAppMotifDropdown(false);
     setIsEditAppointmentModalOpen(true);
   };
@@ -1010,9 +1086,11 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
     const newIso = toClinicIsoString(editAppDate, editAppTime);
     const resolvedThId = editAppTherapist ? editAppTherapist : null;
 
-    const dbNotes = resolvedThId
-      ? `||TH_ID:${resolvedThId}||${trimmedMotif}`
-      : trimmedMotif;
+    const dbNotes = buildAppointmentNoteWithMetadata({
+      text: trimmedMotif,
+      therapistId: resolvedThId,
+      pathologyId: editAppPathologyId || null,
+    });
 
     const { error } = await supabase
       .from('appointments')
@@ -1033,6 +1111,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
                 date_heure: newIso,
                 notes_seance: trimmedMotif,
                 therapist_id: resolvedThId,
+                pathology_id: editAppPathologyId || null,
               }
             : a
         )
@@ -1242,11 +1321,18 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
     }
   };
 
-  const openNewAppointmentModal = () => {
+  const openNewAppointmentModal = (targetPathologyId?: string | unknown) => {
+    const resolvedPathoId =
+      typeof targetPathologyId === 'string' && targetPathologyId
+        ? targetPathologyId
+        : activePathologyEpisode?.id && activePathologyEpisode.id !== 'legacy'
+        ? activePathologyEpisode.id
+        : '';
     setNewAppointmentDate('');
     setNewAppointmentTime('');
     setNewAppointmentMotif('Séance de Suivi');
     setNewAppointmentTherapist('');
+    setNewAppointmentPathologyId(resolvedPathoId);
     setNewAppointmentMessage({ type: '', text: '' });
     setIsNewAppointmentModalOpen(true);
   };
@@ -1263,9 +1349,18 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
     const validTherapistIds = therapists.map(t => t.id);
     const therapistIdToInsert = validTherapistIds.includes(newAppointmentTherapist) ? newAppointmentTherapist : null;
 
-    // To prevent appointments_therapist_id_fkey foreign key violation on DB,
-    // we set therapist_id to null in database and store therapistIdToInsert as metadata in notes_seance.
-    const dbNotes = therapistIdToInsert ? `||TH_ID:${therapistIdToInsert}||${newAppointmentMotif}` : newAppointmentMotif;
+    const effectivePathoId =
+      newAppointmentPathologyId ||
+      (activePathologyEpisode?.id && activePathologyEpisode.id !== 'legacy'
+        ? activePathologyEpisode.id
+        : '');
+
+    // Store therapist & pathology metadata safely inside notes_seance
+    const dbNotes = buildAppointmentNoteWithMetadata({
+      text: newAppointmentMotif,
+      therapistId: therapistIdToInsert,
+      pathologyId: effectivePathoId || null,
+    });
 
     const { error } = await supabase
       .from('appointments')
@@ -1448,7 +1543,8 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       return apptDate >= nowLocalDate;
     });
     const hasUpcoming = upcomingAppts.length > 0;
-    const completedCount = completedAppts.length;
+    const completedCount = pathologySummary.activePerformedCount;
+    const prescribedSessions = pathologySummary.activePrescribedCount;
 
     let lastApptDate: Date | null = null;
     if (completedAppts.length > 0) {
@@ -1460,12 +1556,6 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
         const sortedPast = [...pastAppts].sort((a, b) => parseClinicDate(b.date_heure).getTime() - parseClinicDate(a.date_heure).getTime());
         lastApptDate = parseClinicDate(sortedPast[0].date_heure);
       }
-    }
-
-    let prescribedSessions = patient.nombre_seances || 0;
-    const activeTreatments = treatments.filter(t => t.statut === 'En cours');
-    if (activeTreatments.length > 0) {
-      prescribedSessions = activeTreatments[0].nombre_seances_prescrites || prescribedSessions;
     }
 
     if (prescribedSessions > 0 && completedCount < prescribedSessions && !hasUpcoming) {
@@ -1772,31 +1862,55 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <Card className="border-0 shadow-sm border-t-4 border-t-primary-500">
-                <CardHeader className="flex flex-row items-center justify-between pb-2">
+                <CardHeader className="flex flex-row items-center justify-between pb-2 gap-2 flex-wrap">
                   <CardTitle className="text-sm font-bold flex items-center gap-2 text-primary-700">
                     <Activity className="h-4 w-4" />
                     Traitement Actuel
                   </CardTitle>
-                  {canEditSessionCount && !isEditingSeances && (
+                  <div className="flex items-center gap-1">
                     <Button
                       type="button"
-                      variant="ghost"
+                      variant="outline"
                       size="sm"
-                      className="h-7 px-2 text-[11px] font-bold text-primary-600 hover:text-primary-700 hover:bg-primary-50 gap-1"
-                      onClick={() => {
-                        setSeancesInputVal(String(activeTreatment.seances_prescrites || 0));
-                        setIsEditingSeances(true);
-                      }}
+                      className="h-7 px-2 text-[11px] font-bold text-primary-700 border-primary-200 bg-primary-50/70 hover:bg-primary-100 gap-1"
+                      onClick={() => setIsNewPathologyModalOpen(true)}
+                      title="Ajouter une nouvelle pathologie avec de nouvelles séances"
                     >
-                      <Edit2 className="h-3 w-3" />
-                      Modifier séances
+                      <Plus className="h-3 w-3" />
+                      Nouvelle pathologie
                     </Button>
-                  )}
+                    {canEditSessionCount && !isEditingSeances && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-[11px] font-bold text-primary-600 hover:text-primary-700 hover:bg-primary-50 gap-1"
+                        onClick={() => {
+                          setSeancesInputVal(String(activeTreatment.seances_prescrites || 0));
+                          setIsEditingSeances(true);
+                        }}
+                      >
+                        <Edit2 className="h-3 w-3" />
+                        Modifier séances
+                      </Button>
+                    )}
+                  </div>
                 </CardHeader>
                 <CardContent>
                   <div className="space-y-4">
                     <div>
-                      <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Motif de consultation</h4>
+                      <div className="flex items-center justify-between gap-2">
+                        <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Pathologie active</h4>
+                        {previousPathologies.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('traitements')}
+                            className="text-[10px] font-bold text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2 py-0.5 rounded-full transition-colors cursor-pointer"
+                          >
+                            +{previousPathologies.length} ancienne{previousPathologies.length > 1 ? 's' : ''}
+                          </button>
+                        )}
+                      </div>
                       <p className="text-base font-bold text-slate-900 mt-1">{activeTreatment.motif}</p>
                       {activeTreatment.medecin_prescripteur && (
                         <p className="text-xs text-slate-500 mt-1 font-medium italic">
@@ -2239,7 +2353,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
                     </div>
                   ) : (
                     appointments.filter(app => app.notes_seance).slice(0, 5).map((app) => {
-                      const displayNote = String(app.notes_seance || '').replace(/^\|\|TH_ID:[a-f0-9-]+\|\|/i, '').trim();
+                      const displayNote = parseAppointmentNoteMetadata(app.notes_seance).cleanText;
                       return (
                         <div key={app.id} className="group relative bg-white p-4 rounded-xl border border-slate-100 hover:border-primary-100 hover:shadow-md hover:shadow-primary-500/5 transition-all">
                           <div className="flex items-center justify-between gap-2 mb-2">
@@ -2386,75 +2500,131 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
 
       {activeTab === 'traitements' && (
         <div className="space-y-6">
-          <div className="flex justify-end">
-            <Button onClick={() => setIsNewTreatmentModalOpen(true)} className="gap-2">
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button onClick={() => setIsNewPathologyModalOpen(true)} className="gap-2">
               <Plus className="h-4 w-4" />
-              Nouveau Traitement
+              Nouvelle pathologie &amp; séances
             </Button>
           </div>
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
                 <FileText className="h-5 w-5 text-primary-500" />
-                Historique des Traitements
+                Historique des Pathologies &amp; Traitements ({allPathologies.length})
               </CardTitle>
             </CardHeader>
             <CardContent>
               <div className="space-y-6">
-                {treatments.length === 0 ? (
+                {allPathologies.length === 0 ? (
                   <div className="text-center py-12 text-slate-500 bg-slate-50 rounded-lg border border-dashed border-slate-300">
                     <FileText className="h-12 w-12 mx-auto mb-3 opacity-20" />
-                    <p>Aucun traitement enregistré pour ce patient.</p>
+                    <p>Aucune pathologie enregistrée pour ce patient.</p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="mt-4 gap-1.5"
+                      onClick={() => setIsNewPathologyModalOpen(true)}
+                    >
+                      <Plus className="h-4 w-4" />
+                      Ajouter une pathologie
+                    </Button>
                   </div>
                 ) : (
-                  treatments.map((treatment) => (
-                    <div key={treatment.id} className="border border-slate-200 rounded-lg p-5 bg-white shadow-sm">
-                      <div className="flex justify-between items-start gap-3 mb-4">
-                        <div>
-                          <h3 className="font-semibold text-slate-900 text-lg">{treatment.motif}</h3>
-                          <p className="text-sm text-slate-500 mt-1">
-                            {treatment.date_debut ? `Depuis le ${new Date(treatment.date_debut).toLocaleDateString('fr-FR')}` : 'Date non renseignée'}
-                          </p>
+                  allPathologies.map((treatment) => {
+                    const epAppts = getAppointmentsForEpisode(appointments, treatment, allPathologies);
+                    const epPerformed =
+                      treatment.statut === 'Terminé' && typeof treatment.archived_performed_count === 'number'
+                        ? treatment.archived_performed_count
+                        : epAppts.filter(a => a.statut === 'Effectué' || a.statut === 'Impayé').length;
+                    const epPrescribed = treatment.nombre_seances_prescrites || 0;
+                    const epPct = epPrescribed > 0 ? Math.min(100, Math.round((epPerformed / epPrescribed) * 100)) : 0;
+
+                    return (
+                      <div
+                        key={treatment.id}
+                        className={`border rounded-xl p-5 bg-white shadow-sm transition-all ${
+                          treatment.statut === 'En cours'
+                            ? 'border-primary-200 ring-1 ring-primary-100'
+                            : 'border-slate-200 opacity-90'
+                        }`}
+                      >
+                        <div className="flex flex-wrap justify-between items-start gap-3 mb-4">
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h3 className="font-bold text-slate-900 text-lg">{treatment.motif}</h3>
+                              {treatment.statut === 'En cours' && (
+                                <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-primary-50 text-primary-700 border border-primary-200">
+                                  Active
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-sm text-slate-500 mt-1">
+                              {treatment.date_debut
+                                ? `Début le ${new Date(treatment.date_debut).toLocaleDateString('fr-FR')}`
+                                : 'Date de début non renseignée'}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => openNewAppointmentModal(treatment.id)}
+                              className="h-7 px-2.5 text-xs gap-1 border-primary-200 text-primary-700 hover:bg-primary-50"
+                            >
+                              <Calendar className="h-3 w-3" />
+                              + Séance
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => openEditTreatmentModal(treatment)}
+                              className="h-7 px-2.5 text-xs gap-1 border-slate-200 text-slate-700"
+                            >
+                              <Edit2 className="h-3 w-3" />
+                              Modifier
+                            </Button>
+                            <Badge variant="outline" className={
+                              treatment.statut === 'Terminé' ? "bg-green-100 text-green-700 border-green-200" :
+                              treatment.statut === 'En cours' ? "bg-blue-100 text-blue-700 border-blue-200" :
+                              "bg-slate-100 text-slate-700 border-slate-200"
+                            }>
+                              {treatment.statut || 'En cours'}
+                            </Badge>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => openEditTreatmentModal(treatment)}
-                            className="h-7 px-2.5 text-xs gap-1 border-slate-200 text-slate-700"
-                          >
-                            <Edit2 className="h-3 w-3" />
-                            Modifier
-                          </Button>
-                          <Badge variant="outline" className={
-                            treatment.statut === 'Terminé' ? "bg-green-100 text-green-700 border-green-200" : 
-                            treatment.statut === 'En cours' ? "bg-blue-100 text-blue-700 border-blue-200" : 
-                            "bg-slate-100 text-slate-700 border-slate-200"
-                          }>
-                            {treatment.statut || 'En cours'}
-                          </Badge>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-4 border-t border-slate-100">
+                          <div>
+                            <p className="text-xs text-slate-500 font-medium uppercase tracking-wider mb-1">Progression des séances</p>
+                            <p className="text-slate-900 font-bold tabular-nums">
+                              {epPerformed} / {epPrescribed > 0 ? epPrescribed : '—'} séances réalisées
+                            </p>
+                            {epPrescribed > 0 && (
+                              <div className="h-1.5 w-full bg-slate-100 rounded-full overflow-hidden mt-1.5">
+                                <div
+                                  className={`h-full rounded-full ${treatment.statut === 'Terminé' ? 'bg-emerald-500' : 'bg-primary-500'}`}
+                                  style={{ width: `${epPct}%` }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                          <div>
+                            <p className="text-xs text-slate-500 font-medium uppercase tracking-wider mb-1">Séances associées</p>
+                            <p className="text-slate-900 font-medium">
+                              {epAppts.length} RDV enregistré{epAppts.length > 1 ? 's' : ''}
+                              {allPathologies.length === 1 && totalPatientPaid > 0 ? ` • ${formatMoney(totalPatientPaid)} DH réglés` : ''}
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-xs text-slate-500 font-medium uppercase tracking-wider mb-1">Médecin Prescripteur</p>
+                            <p className="text-slate-900 font-medium">{treatment.medecin_prescripteur || 'Non renseigné'}</p>
+                          </div>
                         </div>
                       </div>
-                      
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-4 border-t border-slate-100">
-                        <div>
-                          <p className="text-xs text-slate-500 font-medium uppercase tracking-wider mb-1">Séances</p>
-                          <p className="text-slate-900 font-medium">{treatment.nombre_seances_prescrites} séances prescrites</p>
-                        </div>
-                        <div>
-                          <p className="text-xs text-slate-500 font-medium uppercase tracking-wider mb-1">Bilan Financier</p>
-                          <p className="text-slate-900 font-medium">
-                            Total réglé : {formatMoney(treatment.total_facture ? treatment.total_facture : (treatments.length === 1 ? totalPatientPaid : 0))} DH
-                          </p>
-                        </div>
-                        <div>
-                          <p className="text-xs text-slate-500 font-medium uppercase tracking-wider mb-1">Médecin Prescripteur</p>
-                          <p className="text-slate-900 font-medium">{treatment.medecin_prescripteur || 'Non renseigné'}</p>
-                        </div>
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </CardContent>
@@ -2498,9 +2668,13 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
                       </tr>
                     ) : (
                       appointments.map((app) => {
-                        const cleanMotif = String(app.notes_seance || '')
-                          .replace(/^\|\|TH_ID:[a-f0-9-]+\|\|/i, '')
-                          .trim();
+                        const cleanMotif = parseAppointmentNoteMetadata(app.notes_seance).cleanText;
+                        const matchedEp =
+                          allPathologies.length > 1
+                            ? allPathologies.find((ep) =>
+                                getAppointmentsForEpisode([app], ep, allPathologies).length > 0
+                              )
+                            : null;
                         return (
                           <tr key={app.id} className="bg-white hover:bg-slate-50 transition-colors">
                             <td className="px-6 py-4 font-medium text-slate-900">
@@ -2510,15 +2684,22 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
                               })}
                             </td>
                             <td className="px-6 py-4">
-                              <button
-                                type="button"
-                                onClick={() => openEditAppointmentModal(app)}
-                                title="Cliquer pour modifier le motif de cette séance"
-                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-primary-50 border border-slate-200 hover:border-primary-200 text-xs font-semibold text-slate-800 hover:text-primary-700 transition-colors cursor-pointer text-left"
-                              >
-                                <span>{cleanMotif || 'Non précisé'}</span>
-                                <Edit2 className="h-3 w-3 opacity-60 shrink-0" />
-                              </button>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditAppointmentModal(app)}
+                                  title="Cliquer pour modifier le motif de cette séance"
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-primary-50 border border-slate-200 hover:border-primary-200 text-xs font-semibold text-slate-800 hover:text-primary-700 transition-colors cursor-pointer text-left"
+                                >
+                                  <span>{cleanMotif || 'Non précisé'}</span>
+                                  <Edit2 className="h-3 w-3 opacity-60 shrink-0" />
+                                </button>
+                                {matchedEp && (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                    {matchedEp.motif}
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="px-6 py-4 text-slate-600">
                               {app.duree || 30} min
@@ -3198,7 +3379,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
               onChange={(e) => {
                 setSelectedAppointmentId(e.target.value);
                 const app = appointments.find(a => a.id === e.target.value);
-                setNoteContent(String(app?.notes_seance || '').replace(/^\|\|TH_ID:[a-f0-9-]+\|\|/i, ''));
+                setNoteContent(parseAppointmentNoteMetadata(app?.notes_seance).cleanText);
               }}
               className="w-full p-2 border border-slate-200 rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-primary-500"
             >
@@ -3513,6 +3694,25 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
             label="Motif(s) de la séance"
             placeholder="Sélectionner ou saisir jusqu’à 2 motifs..."
           />
+
+          {allPathologies.length > 1 && (
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold text-slate-600 uppercase tracking-wider">
+                Pathologie concernée
+              </label>
+              <select
+                value={newAppointmentPathologyId}
+                onChange={(e) => setNewAppointmentPathologyId(e.target.value)}
+                className="w-full p-2 border border-slate-200 rounded-lg bg-white text-sm font-medium text-slate-800 focus:ring-2 focus:ring-primary-500"
+              >
+                {allPathologies.map((ep) => (
+                  <option key={ep.id} value={ep.id}>
+                    {ep.motif} ({ep.statut})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <div className="pt-4 flex justify-end gap-3 border-t border-slate-100">
             <Button type="button" variant="outline" onClick={() => setIsNewAppointmentModalOpen(false)}>
@@ -4084,6 +4284,24 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
             placeholder="Sélectionner ou saisir jusqu’à 2 motifs..."
           />
 
+          {allPathologies.length > 1 && (
+            <div className="space-y-1.5">
+              <label className="text-sm font-medium text-slate-700">Pathologie associée</label>
+              <select
+                value={editAppPathologyId}
+                onChange={(e) => setEditAppPathologyId(e.target.value)}
+                className="w-full p-2.5 border border-slate-200 rounded-lg bg-white text-sm text-slate-900 focus:ring-2 focus:ring-primary-500 outline-none"
+              >
+                <option value="">Attribution automatique par date</option>
+                {allPathologies.map((ep) => (
+                  <option key={ep.id} value={ep.id}>
+                    {ep.motif} ({ep.statut})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <div className="space-y-1.5">
             <label className="text-sm font-medium text-slate-700">Praticien (optionnel)</label>
             <select
@@ -4131,6 +4349,19 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
           </div>
         </form>
       </Modal>
+
+      {/* Modal Ajouter une nouvelle pathologie (pour patients anciens & nouveaux) */}
+      <NewPathologyModal
+        isOpen={isNewPathologyModalOpen}
+        onClose={() => setIsNewPathologyModalOpen(false)}
+        patient={patient}
+        appointments={appointments}
+        treatments={treatments}
+        therapists={therapists}
+        availableMotifs={motifs}
+        canEditSessionCount={canEditSessionCount}
+        onSuccess={fetchPatientDetails}
+      />
 
       {/* Modal Personnalisation Mise en Page Factures & Calendrier de Soins */}
       <Modal

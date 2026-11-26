@@ -15,11 +15,22 @@ import { roundMoney, isPaidBillingStatus } from '@/lib/financeUtils';
 import { openPatientDossier } from '@/lib/patientNavigation';
 import { DualMotifSelector } from '@/components/motifs/DualMotifSelector';
 import { STANDARD_MOTIFS } from '@/lib/motifUtils';
+import {
+  parseAppointmentNoteMetadata,
+  buildAppointmentNoteWithMetadata,
+  resolvePatientPathologies,
+  getActivePathologySummary,
+  PatientPathologyEpisode,
+} from '@/lib/pathologyUtils';
 
 interface Patient {
   id: string;
   nom: string;
   prenom: string;
+  pathologie?: string;
+  nombre_seances?: number;
+  notes_antecedents?: any;
+  created_at?: string;
 }
 
 interface Therapist {
@@ -33,11 +44,23 @@ interface Appointment {
   id: string;
   patient_id: string;
   therapist_id?: string;
+  pathology_id?: string | null;
   date_heure: string;
   duree: number;
   statut: string;
   notes_seance: string; // Utilisé pour stocker "Bilan" ou "Séance"
-  patients?: { nom: string; prenom: string; telephone?: string; pathologie?: string; atcd?: string; follow_up_status?: string };
+  patients?: {
+    id?: string;
+    nom: string;
+    prenom: string;
+    telephone?: string;
+    pathologie?: string;
+    nombre_seances?: number;
+    notes_antecedents?: any;
+    created_at?: string;
+    atcd?: string;
+    follow_up_status?: string;
+  };
   therapists?: { nom: string; prenom: string };
 }
 
@@ -67,7 +90,9 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
   const [newAppointmentTime, setNewAppointmentTime] = useState('');
   const [newAppointmentMotif, setNewAppointmentMotif] = useState('Séance de Suivi');
   const [newAppointmentTherapist, setNewAppointmentTherapist] = useState('');
+  const [newAppointmentPathologyId, setNewAppointmentPathologyId] = useState('');
   const [showNewMotifDropdown, setShowNewMotifDropdown] = useState(false);
+  const [treatments, setTreatments] = useState<any[]>([]);
   
   // Form state
   const [selectedPatient, setSelectedPatient] = useState('');
@@ -87,6 +112,7 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
   const [editTime, setEditTime] = useState('');
   const [editMotif, setEditMotif] = useState('');
   const [editTherapist, setEditTherapist] = useState('');
+  const [editPathologyId, setEditPathologyId] = useState('');
   const [showEditMotifDropdown, setShowEditMotifDropdown] = useState(false);
   const [currentTime, setCurrentTime] = useState(() => getMoroccoNow());
   const [isMobile, setIsMobile] = useState(false);
@@ -174,13 +200,22 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     fetchTherapists();
     fetchMotifs();
 
-    const handleFocus = () => fetchAppointments();
+    const handleFocus = () => {
+      fetchAppointments();
+      fetchPatients();
+    };
     const handlePainEvent = () => fetchAppointments();
+    const handlePathologyEvent = () => {
+      fetchAppointments();
+      fetchPatients();
+    };
     window.addEventListener('focus', handleFocus);
     window.addEventListener('reforme_pain_updated', handlePainEvent);
+    window.addEventListener('reforme_pathology_updated', handlePathologyEvent);
     return () => {
       window.removeEventListener('focus', handleFocus);
       window.removeEventListener('reforme_pain_updated', handlePainEvent);
+      window.removeEventListener('reforme_pathology_updated', handlePathologyEvent);
     };
   }, [currentDate]);
 
@@ -244,33 +279,35 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
       .lte('date_heure', endRange);
     
     if (!appError && appData) {
-      const { data: patData } = await supabase.from('patients').select('id, nom, prenom, telephone, pathologie, atcd, follow_up_status');
-      const { data: therData } = await supabase.from('therapists').select('id, nom, prenom');
-      
-      const patientsMap = new Map(patData ? patData.map(p => [p.id, p]) : []);
-      const therapistsMap = new Map(therData ? therData.map(t => [t.id, t]) : []);
-      
-      const mappedData = appData.map(app => {
-        let cleanNotes = app.notes_seance || '';
-        let resolvedTherapistId = app.therapist_id;
-        
-        if (cleanNotes.includes('||TH_ID:')) {
-          const match = cleanNotes.match(/\|\|TH_ID:([a-f0-9-]+)\|\|(.*)/s);
-          if (match) {
-            resolvedTherapistId = match[1];
-            cleanNotes = match[2];
-          }
-        }
-        
+      const [{ data: patData }, { data: therData }, { data: treatData }] = await Promise.all([
+        supabase
+          .from('patients')
+          .select('id, nom, prenom, telephone, pathologie, nombre_seances, notes_antecedents, created_at, atcd, follow_up_status'),
+        supabase.from('therapists').select('id, nom, prenom'),
+        supabase
+          .from('treatments')
+          .select('id, patient_id, motif, nombre_seances_prescrites, date_debut, medecin_prescripteur, statut, created_at'),
+      ]);
+
+      if (treatData) setTreatments(treatData);
+
+      const patientsMap = new Map(patData ? patData.map((p: any) => [p.id, p]) : []);
+      const therapistsMap = new Map(therData ? therData.map((t: any) => [t.id, t]) : []);
+
+      const mappedData = appData.map((app: any) => {
+        const meta = parseAppointmentNoteMetadata(app.notes_seance);
+        const resolvedTherapistId = meta.therapistId || app.therapist_id;
+
         return {
           ...app,
           therapist_id: resolvedTherapistId,
-          notes_seance: cleanNotes,
+          pathology_id: meta.pathologyId,
+          notes_seance: meta.cleanText,
           patients: patientsMap.get(app.patient_id),
-          therapists: therapistsMap.get(resolvedTherapistId)
+          therapists: therapistsMap.get(resolvedTherapistId),
         };
       });
-      
+
       setAppointments(mappedData);
     } else if (appError) {
       console.warn("Avertissement chargement rendez-vous:", appError?.message);
@@ -280,9 +317,9 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
   const fetchPatients = async () => {
     const { data, error } = await supabase
       .from('patients')
-      .select('id, nom, prenom')
+      .select('id, nom, prenom, pathologie, nombre_seances, notes_antecedents, created_at')
       .order('nom');
-      
+
     if (!error && data) {
       setPatients(data);
     }
@@ -295,6 +332,7 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     setErrorMsg(null);
     setSelectedPatient('');
     setPatientSearchQuery('');
+    setNewAppointmentPathologyId('');
     setIsPatientDropdownOpen(false);
     
     // Safely set the initial therapist choice for the new appointment
@@ -303,6 +341,18 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     setNewAppointmentTherapist(therapistExists ? activeTherapistId : '');
     
     setIsModalOpen(true);
+  };
+
+  const getPatientPathologiesForId = (pid?: string): PatientPathologyEpisode[] => {
+    if (!pid) return [];
+    const patObj =
+      patients.find((p) => p.id === pid) ||
+      appointments.find((a) => a.patient_id === pid)?.patients;
+    if (!patObj) return [];
+    return resolvePatientPathologies(
+      patObj,
+      treatments.filter((t) => t.patient_id === pid)
+    );
   };
 
   const handleSaveAppointment = async (e: React.FormEvent) => {
@@ -325,9 +375,20 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     const validTherapistIds = therapists.map(t => t.id);
     const therapistIdToInsert = validTherapistIds.includes(newAppointmentTherapist) ? newAppointmentTherapist : null;
 
-    // To prevent appointments_therapist_id_fkey foreign key violation on DB (due to legacy team_members constraint),
-    // we set therapist_id to null in database and store therapistIdToInsert as metadata in notes_seance.
-    const dbNotes = therapistIdToInsert ? `||TH_ID:${therapistIdToInsert}||${newAppointmentMotif}` : newAppointmentMotif;
+    let resolvedPathoId: string | null = newAppointmentPathologyId || null;
+    if (!resolvedPathoId) {
+      const episodes = getPatientPathologiesForId(selectedPatient);
+      const activeEp = episodes.find((ep) => ep.statut === 'En cours') || episodes[0];
+      if (activeEp && activeEp.id !== 'legacy') {
+        resolvedPathoId = activeEp.id;
+      }
+    }
+
+    const dbNotes = buildAppointmentNoteWithMetadata({
+      text: newAppointmentMotif,
+      therapistId: therapistIdToInsert,
+      pathologyId: resolvedPathoId,
+    });
 
     const { error } = await supabase
       .from('appointments')
@@ -344,6 +405,7 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     if (!error) {
       setIsModalOpen(false);
       setSelectedPatient('');
+      setNewAppointmentPathologyId('');
       fetchAppointments();
     } else {
       setErrorMsg("Erreur d'ajout : " + error.message);
@@ -362,9 +424,11 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     const validTherapistIds = therapists.map(t => t.id);
     const therapistIdToUpdate = validTherapistIds.includes(editTherapist) ? editTherapist : null;
 
-    // To prevent appointments_therapist_id_fkey foreign key violation on DB,
-    // we set therapist_id to null in database and store therapistIdToUpdate as metadata in notes_seance.
-    const dbNotes = therapistIdToUpdate ? `||TH_ID:${therapistIdToUpdate}||${editMotif}` : editMotif;
+    const dbNotes = buildAppointmentNoteWithMetadata({
+      text: editMotif,
+      therapistId: therapistIdToUpdate,
+      pathologyId: editPathologyId || selectedAppointment.pathology_id || null,
+    });
 
     const { error } = await supabase
       .from('appointments')
@@ -414,6 +478,7 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
         statut: 'Programmé'
       };
 
+      let cleanDemandNotes = '';
       if (isReport) {
         const dateMatch = selectedAppointment.notes_seance.match(/Date souhaitée:\s*([^\s|]+)\s*(?:à|a)?\s*([^\s|]+)?/i);
         if (dateMatch && dateMatch[1]) {
@@ -424,10 +489,15 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
             ? toClinicIsoString(reqDate, /^\d{2}:\d{2}$/.test(hm) ? hm : '10:00')
             : `${reqDate}T${rawTime.length === 5 ? rawTime + ':00' : rawTime}`;
         }
-        updatePayload.notes_seance = `Report validé (${selectedAppointment.notes_seance.replace(/\[DEMANDE_REPORT\]/g, '').trim()})`;
+        cleanDemandNotes = `Report validé (${selectedAppointment.notes_seance.replace(/\[DEMANDE_REPORT\]/g, '').trim()})`;
       } else {
-        updatePayload.notes_seance = selectedAppointment.notes_seance?.replace(/\[DEMANDE.*?\]/g, '').trim() || 'Séance confirmée';
+        cleanDemandNotes = selectedAppointment.notes_seance?.replace(/\[DEMANDE.*?\]/g, '').trim() || 'Séance confirmée';
       }
+      updatePayload.notes_seance = buildAppointmentNoteWithMetadata({
+        text: cleanDemandNotes,
+        therapistId: selectedAppointment.therapist_id || null,
+        pathologyId: selectedAppointment.pathology_id || null,
+      });
 
       const { error } = await supabase.from('appointments').update(updatePayload).eq('id', selectedAppointment.id);
       if (error) throw error;
@@ -478,7 +548,11 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     const isoDateTime = toClinicIsoString(editDate, editTime);
     const validTherapistIds = therapists.map(t => t.id);
     const therapistIdToUpdate = validTherapistIds.includes(editTherapist) ? editTherapist : null;
-    const dbNotes = therapistIdToUpdate ? `||TH_ID:${therapistIdToUpdate}||${editMotif}` : editMotif;
+    const dbNotes = buildAppointmentNoteWithMetadata({
+      text: editMotif,
+      therapistId: therapistIdToUpdate,
+      pathologyId: editPathologyId || selectedAppointment.pathology_id || null,
+    });
     
     // 1. Mettre à jour le statut, la date, le praticien et le motif du rendez-vous
     const { error: apptUpdateError } = await supabase
@@ -579,7 +653,11 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     const isoDateTime = toClinicIsoString(editDate, editTime);
     const validTherapistIds = therapists.map(t => t.id);
     const therapistIdToUpdate = validTherapistIds.includes(editTherapist) ? editTherapist : null;
-    const dbNotes = therapistIdToUpdate ? `||TH_ID:${therapistIdToUpdate}||${editMotif}` : editMotif;
+    const dbNotes = buildAppointmentNoteWithMetadata({
+      text: editMotif,
+      therapistId: therapistIdToUpdate,
+      pathologyId: editPathologyId || selectedAppointment.pathology_id || null,
+    });
     
     // 1. Mark appointment as Impayé and save details
     const { error: apptError } = await supabase
@@ -766,6 +844,7 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
                       setEditTime(format(appDate, 'HH:mm'));
                       setEditMotif(appt.notes_seance || '');
                       setEditTherapist(appt.therapist_id || '');
+                      setEditPathologyId(appt.pathology_id || '');
                       setIsBillingModalOpen(true);
                     }
                   }}
@@ -925,6 +1004,7 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
                                   setEditTime(format(appDate, 'HH:mm'));
                                   setEditMotif(app.notes_seance || 'Séance de Suivi');
                                   setEditTherapist(app.therapist_id || '');
+                                  setEditPathologyId(app.pathology_id || '');
                                   setErrorMsg(null);
                                   setIsBillingModalOpen(true);
                                 }}
@@ -1157,6 +1237,9 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
                         onClick={() => {
                           setSelectedPatient(p.id);
                           setPatientSearchQuery(`${p.nom} ${p.prenom}`);
+                          const eps = getPatientPathologiesForId(p.id);
+                          const act = eps.find((ep) => ep.statut === 'En cours') || eps[0];
+                          setNewAppointmentPathologyId(act && act.id !== 'legacy' ? act.id : '');
                           setIsPatientDropdownOpen(false);
                         }}
                       >
@@ -1190,6 +1273,29 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
               )}
             </AnimatePresence>
           </div>
+
+          {selectedPatient && (() => {
+            const patientEpisodes = getPatientPathologiesForId(selectedPatient);
+            if (patientEpisodes.length <= 1) return null;
+            return (
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1">
+                  Pathologie concernée
+                </label>
+                <select
+                  value={newAppointmentPathologyId}
+                  onChange={(e) => setNewAppointmentPathologyId(e.target.value)}
+                  className="w-full p-2.5 border border-slate-200 rounded-xl text-sm font-semibold text-slate-900 bg-slate-50/50 outline-none focus:border-primary-500"
+                >
+                  {patientEpisodes.map((ep) => (
+                    <option key={ep.id} value={ep.id === 'legacy' ? '' : ep.id}>
+                      {ep.motif} ({ep.statut})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            );
+          })()}
 
           <div className="pt-6 flex flex-col sm:flex-row gap-3">
             <Button 
@@ -1321,11 +1427,25 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
                       {selectedAppointment.patients?.prenom} {selectedAppointment.patients?.nom}
                     </p>
                   )}
-                  {selectedAppointment.patients?.pathologie && (
-                    <p className="text-xs text-slate-500 font-medium truncate">
-                      {selectedAppointment.patients.pathologie}
-                    </p>
-                  )}
+                  {(() => {
+                    const patObj = selectedAppointment.patients;
+                    if (!patObj) return null;
+                    const summary = getActivePathologySummary(
+                      patObj,
+                      appointments,
+                      treatments
+                    );
+                    const displayPatho =
+                      summary.activePathologyName !== 'Non renseigné'
+                        ? summary.activePathologyName
+                        : patObj.pathologie;
+                    if (!displayPatho) return null;
+                    return (
+                      <p className="text-xs text-slate-500 font-medium truncate">
+                        {displayPatho}
+                      </p>
+                    );
+                  })()}
                   {selectedAppointment.patients?.follow_up_status?.startsWith('PAIN:') && (() => {
                     const parts = selectedAppointment.patients.follow_up_status.replace('PAIN:', '').split('|');
                     const score = parseInt(parts[0], 10);
@@ -1415,6 +1535,29 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
                   placeholder="Sélectionner ou saisir jusqu’à 2 motifs..."
                 />
               </div>
+              {selectedAppointment?.patient_id && (() => {
+                const patEpisodes = getPatientPathologiesForId(selectedAppointment.patient_id);
+                if (patEpisodes.length <= 1) return null;
+                return (
+                  <div className="col-span-2 space-y-1.5">
+                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1">
+                      Pathologie associée
+                    </label>
+                    <select
+                      value={editPathologyId}
+                      onChange={(e) => setEditPathologyId(e.target.value)}
+                      className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-bold text-slate-900 bg-slate-50/30 outline-none focus:border-primary-500"
+                    >
+                      <option value="">Rattachement automatique (par date)</option>
+                      {patEpisodes.map((ep) => (
+                        <option key={ep.id} value={ep.id === 'legacy' ? '' : ep.id}>
+                          {ep.motif} ({ep.statut})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                );
+              })()}
             </div>
             <Button 
               type="button" 

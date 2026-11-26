@@ -318,9 +318,13 @@ export function parsePainLogsFromPatient(rawInput: any, patientId?: string): Pai
 }
 
 /**
- * Helper to fetch existing exercises & painLogs on a patient record before updating one of them.
+ * Helper to fetch existing exercises, painLogs & pathologies on a patient record before updating one of them.
  */
-async function getExistingCloudData(patientId: string): Promise<{ exercises: ExerciseItem[]; painLogs: PainLogItem[] }> {
+async function getExistingCloudData(patientId: string): Promise<{
+  exercises: ExerciseItem[];
+  painLogs: PainLogItem[];
+  extraFields: Record<string, any>;
+}> {
   try {
     const { data } = await supabase
       .from('patients')
@@ -328,9 +332,20 @@ async function getExistingCloudData(patientId: string): Promise<{ exercises: Exe
       .eq('id', patientId)
       .single();
     if (data) {
+      let extraFields: Record<string, any> = {};
+      if (typeof data.notes_antecedents === 'string' && data.notes_antecedents.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(data.notes_antecedents);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const { exercises: _ex, painLogs: _pl, ...rest } = parsed;
+            extraFields = rest;
+          }
+        } catch {}
+      }
       return {
         exercises: parseExercisesFromPatient(data.notes_antecedents, patientId),
-        painLogs: parsePainLogsFromPatient(data, patientId)
+        painLogs: parsePainLogsFromPatient(data, patientId),
+        extraFields,
       };
     }
   } catch (e) {
@@ -338,13 +353,14 @@ async function getExistingCloudData(patientId: string): Promise<{ exercises: Exe
   }
   return {
     exercises: parseExercisesFromPatient(null, patientId),
-    painLogs: parsePainLogsFromPatient(null, patientId)
+    painLogs: parsePainLogsFromPatient(null, patientId),
+    extraFields: {},
   };
 }
 
 /**
  * Saves exercises both in Supabase (notes_antecedents) and localStorage,
- * preserving any existing painLogs and syncing across duplicate phone records.
+ * preserving any existing painLogs/pathologies and syncing across duplicate phone records.
  */
 export async function saveExercisesForPatient(
   patientId: string,
@@ -361,7 +377,7 @@ export async function saveExercisesForPatient(
       }
     }
 
-    // 2. Preserve existing painLogs when saving exercises
+    // 2. Preserve existing painLogs & pathologies when saving exercises
     const existing = await getExistingCloudData(patientId);
 
     // Guard against multi-megabyte (>4.5MB) raw video files that would cause SQL statement timeouts.
@@ -370,6 +386,7 @@ export async function saveExercisesForPatient(
       item => !(item.url && item.url.startsWith('data:') && item.url.length > MAX_DATA_URL_LENGTH)
     );
     const payload = JSON.stringify({
+      ...existing.extraFields,
       exercises: cloudSafeExercises,
       painLogs: existing.painLogs.slice(0, 90)
     });
@@ -447,6 +464,7 @@ export async function savePainLogsForPatient(
     );
 
     const payload = JSON.stringify({
+      ...existing.extraFields,
       exercises: cloudSafeExercises,
       painLogs: sortedLogs.slice(0, 90)
     });
