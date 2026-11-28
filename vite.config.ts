@@ -19,7 +19,7 @@ export default defineConfig(({mode}) => {
           short_name: 'ReForme',
           description: 'Centre de kinésithérapie ReForme — Suivi des séances, douleur EVA et rendez-vous.',
           theme_color: '#10b981',
-          background_color: '#f8fafc',
+          background_color: '#ffffff',
           display: 'standalone',
           orientation: 'portrait',
           start_url: '/',

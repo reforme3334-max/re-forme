@@ -216,3 +216,82 @@ export async function syncExistingPushSubscription(patientId: string): Promise<{
     serverConfigured: res.serverConfigured,
   };
 }
+
+export interface ServerPushSendResult {
+  ok: boolean;
+  configured: boolean;
+  sent: number;
+  failed: number;
+  pruned: number;
+  reason?: string;
+  error?: string;
+}
+
+export async function sendServerTestPush(params: {
+  patientId: string;
+  title: string;
+  body: string;
+  url?: string;
+  tag?: string;
+}): Promise<ServerPushSendResult> {
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (!session?.access_token) {
+      return {
+        ok: false,
+        configured: false,
+        sent: 0,
+        failed: 0,
+        pruned: 0,
+        error: 'Session non authentifiée.',
+      };
+    }
+
+    const response = await fetch('/api/push/send', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.access_token}`,
+      },
+      body: JSON.stringify({
+        patientId: params.patientId,
+        title: params.title,
+        body: params.body,
+        url: params.url || '/#espace-patient',
+        tag: params.tag || `test-push-${Date.now()}`,
+      }),
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      return {
+        ok: false,
+        configured: Boolean(data?.configured),
+        sent: 0,
+        failed: 0,
+        pruned: 0,
+        error: data?.error || `Erreur HTTP ${response.status}`,
+      };
+    }
+
+    return {
+      ok: true,
+      configured: Boolean(data?.configured),
+      sent: Number(data?.sent || 0),
+      failed: Number(data?.failed || 0),
+      pruned: Number(data?.pruned || 0),
+      reason: data?.reason,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      configured: false,
+      sent: 0,
+      failed: 0,
+      pruned: 0,
+      error: err?.message || 'Erreur réseau lors de l’envoi push.',
+    };
+  }
+}

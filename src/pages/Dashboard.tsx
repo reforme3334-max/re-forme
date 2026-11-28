@@ -36,6 +36,7 @@ import {
   buildEvaWhatsAppUrl,
   buildRdvWhatsAppUrl,
 } from '../lib/patientNotificationsService';
+import { PushTestUtilityCard } from '../components/pwa/PushTestUtilityCard';
 
 // Components
 const StatCard = ({ title, value, icon: Icon, description, colorClass = "text-indigo-600", bgClass = "bg-indigo-50", trend, trendType = "positive" }: any) => {
@@ -1997,6 +1998,9 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
           </CardContent>
         </Card>
       </div>
+
+      {/* 5.6. Utilitaire de test Push PWA */}
+      <PushTestUtilityCard patients={rawData.patients} onRefreshData={fetchData} />
 
       {/* 6. Suivi des Évaluations de Douleur (EVA) reçues */}
       {recentPainPatients.length > 0 && (
