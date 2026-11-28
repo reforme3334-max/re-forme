@@ -1,12 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { supabase, supabaseUrl, supabaseAnonKey, clearStoredAuthSession } from '../lib/supabaseClient';
-import { LogOut, AlertCircle, Calendar, Clock, CheckCircle, CreditCard, Activity, User, Key, FileText, Settings, Phone, MessageCircle, Plus, Download, Camera, Upload, Trash2, Image as ImageIcon, Play, HeartPulse, ExternalLink, CheckCircle2, ChevronRight, Trophy, ShieldCheck } from 'lucide-react';
+import { LogOut, AlertCircle, Calendar, Clock, CheckCircle, CreditCard, Activity, User, Key, FileText, Settings, Phone, MessageCircle, Plus, Download, Camera, Upload, Trash2, Image as ImageIcon, Play, HeartPulse, ExternalLink, CheckCircle2, ChevronRight, Trophy, ShieldCheck, Bell, BellRing, Sparkles, CalendarPlus, X, Check } from 'lucide-react';
 import { Card, CardContent } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { ReviewSection } from '../components/reviews/ReviewSection';
 import { Modal } from '../components/ui/modal';
 import { PainEvolutionChart } from '../components/patients/PainEvolutionChart';
-import { parseExercisesFromPatient, parsePainLogsFromPatient, savePainLogsForPatient, ExerciseItem, PainLogItem } from '../lib/exercisesService';
+import { parseExercisesFromPatient, parsePainLogsFromPatient, savePainLogsForPatient, extractPainDayKey, ExerciseItem, PainLogItem } from '../lib/exercisesService';
 import { getMoroccoNow, getMoroccoTodayStr, parseClinicDate, toClinicIsoString } from '../lib/timeUtils';
 import { parsePatientMutuelle, serializeAtcdWithMutuelle } from '../lib/mutuelleUtils';
 import { sanitizeBillings, formatMoney, sumMoney, isUnpaidBillingStatus, isPaidBillingStatus, getBillDate, fetchAllRows } from '../lib/financeUtils';
@@ -30,6 +30,15 @@ import {
   buildAppointmentNoteWithMetadata,
   getActivePathologySummary,
 } from '../lib/pathologyUtils';
+import {
+  parsePatientNotifications,
+  markPatientNotificationRead,
+  downloadRdvCalendarIcs,
+  triggerBrowserNotificationIfAllowed,
+  PatientNotificationItem,
+} from '../lib/patientNotificationsService';
+import { PWAInstallButton } from '../components/pwa/PWAInstallButton';
+import { ensurePushSubscription } from '../lib/pwaServiceWorker';
 
 export function PatientPortal() {
   const [patient, setPatient] = useState<any>(null);
@@ -95,12 +104,34 @@ export function PatientPortal() {
   const [isStaffPreview, setIsStaffPreview] = useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
+  // Patient Notifications & Reminders State
+  const [clinicNotifications, setClinicNotifications] = useState<PatientNotificationItem[]>([]);
+  const [isNotifOpen, setIsNotifOpen] = useState(false);
+  const [evaDismissedToday, setEvaDismissedToday] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(`reforme_eva_banner_dismissed_${getMoroccoTodayStr()}`) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [evaHighlight, setEvaHighlight] = useState(false);
+  const [browserNotifPermission, setBrowserNotifPermission] = useState<string>(() => {
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      return window.Notification.permission;
+    }
+    return 'unsupported';
+  });
+  const evaSectionRef = React.useRef<HTMLElement>(null);
+  const notifDropdownRef = React.useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     fetchPatientData(false);
 
-    // Auto-refresh when tab gains focus so new exercises added by the kiné appear immediately
+    // Auto-refresh when tab gains focus so new exercises / notifications added by the kiné appear immediately
     const handleFocus = () => fetchPatientData(true);
+    const handleNotifEvent = () => fetchPatientData(true);
     window.addEventListener('focus', handleFocus);
+    window.addEventListener('reforme_patient_notif_updated', handleNotifEvent);
 
     // Background sync every 20 seconds
     const interval = setInterval(() => {
@@ -109,9 +140,45 @@ export function PatientPortal() {
 
     return () => {
       window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('reforme_patient_notif_updated', handleNotifEvent);
       clearInterval(interval);
     };
   }, []);
+
+  // Close notification dropdown on outside click
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (notifDropdownRef.current && !notifDropdownRef.current.contains(event.target as Node)) {
+        setIsNotifOpen(false);
+      }
+    };
+    if (isNotifOpen) {
+      document.addEventListener('mousedown', handleClickOutside);
+    }
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [isNotifOpen]);
+
+  // Realtime listener for live notifications & appointment changes
+  useEffect(() => {
+    if (!patient?.id) return;
+    const channel = supabase
+      .channel(`patient-portal-live-${patient.id}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'patients', filter: `id=eq.${patient.id}` },
+        () => fetchPatientData(true)
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'appointments', filter: `patient_id=eq.${patient.id}` },
+        () => fetchPatientData(true)
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [patient?.id]);
 
   const fetchPatientData = async (silent = false) => {
     if (!silent) setLoading(true);
@@ -295,13 +362,21 @@ export function PatientPortal() {
         setPainLogs(loadedPainLogs);
 
         const todayStr = getMoroccoTodayStr();
-        const todayLog = loadedPainLogs.find((p) => p.date && p.date.startsWith(todayStr));
+        const todayLog = loadedPainLogs.find((p) => extractPainDayKey(p.date) === todayStr);
         if (todayLog && !silent) {
           setPainLevel(todayLog.score);
           setPainNote(todayLog.note || '');
         }
       } catch (err) {
         console.error('Erreur chargement douleur:', err);
+      }
+
+      // 4. Load clinic-sent notifications (EVA encouragement & RDV reminders)
+      try {
+        const loadedNotifs = parsePatientNotifications(samePersonRows, patientData.id);
+        setClinicNotifications(loadedNotifs);
+      } catch (err) {
+        console.warn('Erreur chargement notifications patient:', err);
       }
 
       const parsedMut = parsePatientMutuelle(patientData);
@@ -672,6 +747,7 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
   }
 
   const now = getMoroccoNow();
+  const todayStr = getMoroccoTodayStr();
   
   // Pending Requests (Appointments in 'En attente' or notes containing [DEMANDE])
   const pendingRequests = appointments.filter(
@@ -702,6 +778,109 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
   const mutuelleInfo = parsePatientMutuelle(patient);
   const isClubPlayer = Boolean(mutuelleInfo.club && mutuelleInfo.club.trim());
   const clubName = mutuelleInfo.club?.trim();
+
+  // Compute EVA today status & Next Appointment countdown
+  const todayPainLog = painLogs.find((p) => extractPainDayKey(p.date) === todayStr) || null;
+  const hasLoggedEvaToday = Boolean(todayPainLog);
+
+  const nextApptMeta = (() => {
+    if (!nextAppointment) return null;
+    const apptDate = parseClinicDate(nextAppointment.date_heure);
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const apptStart = new Date(apptDate.getFullYear(), apptDate.getMonth(), apptDate.getDate());
+    const diffDays = Math.round((apptStart.getTime() - todayStart.getTime()) / (1000 * 60 * 60 * 24));
+    const timeLabel = apptDate.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+    const fullDateLabel = apptDate.toLocaleDateString('fr-FR', {
+      weekday: 'long',
+      day: 'numeric',
+      month: 'long',
+    });
+
+    let badgeLabel = `Dans ${diffDays} jours`;
+    let urgency: 'today' | 'tomorrow' | 'soon' | 'later' = 'later';
+    if (diffDays === 0) {
+      badgeLabel = `Aujourd'hui à ${timeLabel}`;
+      urgency = 'today';
+    } else if (diffDays === 1) {
+      badgeLabel = `Demain à ${timeLabel}`;
+      urgency = 'tomorrow';
+    } else if (diffDays <= 3) {
+      badgeLabel = `Dans ${diffDays} jours`;
+      urgency = 'soon';
+    }
+
+    return { apptDate, diffDays, timeLabel, fullDateLabel, badgeLabel, urgency };
+  })();
+
+  const unreadClinicNotifs = clinicNotifications.filter((n) => !n.readAt);
+  const activeReminderCount =
+    unreadClinicNotifs.length +
+    (!hasLoggedEvaToday ? 1 : 0) +
+    (nextApptMeta && nextApptMeta.diffDays <= 7 ? 1 : 0);
+
+  const scrollToEvaSection = () => {
+    setActiveTab('accueil');
+    setIsNotifOpen(false);
+    setTimeout(() => {
+      evaSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setEvaHighlight(true);
+      setTimeout(() => setEvaHighlight(false), 2200);
+    }, 80);
+  };
+
+  const handleMarkClinicNotifsRead = async (ids: string[]) => {
+    if (!patient?.id || ids.length === 0) return;
+    const idSet = new Set(ids);
+    const nowIso = new Date().toISOString();
+    setClinicNotifications((prev) =>
+      prev.map((n) => (idSet.has(n.id) && !n.readAt ? { ...n, readAt: nowIso } : n))
+    );
+    await markPatientNotificationRead(patient.id, ids, patient.telephone);
+  };
+
+  const handleEnableBrowserNotifications = async () => {
+    try {
+      const { permission } = await ensurePushSubscription();
+      setBrowserNotifPermission(permission);
+      if (permission === 'granted') {
+        triggerBrowserNotificationIfAllowed(
+          'ReForme Center — Alertes activées',
+          'Vous recevrez désormais vos rappels de rendez-vous et de suivi EVA.',
+          `welcome_${patient.id}_${todayStr}`
+        );
+      }
+    } catch {}
+  };
+
+  // Trigger native browser notification (once per day) when permission is granted
+  if (
+    typeof window !== 'undefined' &&
+    browserNotifPermission === 'granted' &&
+    !isStaffPreview
+  ) {
+    if (nextApptMeta && nextApptMeta.diffDays <= 1) {
+      triggerBrowserNotificationIfAllowed(
+        `Rappel RDV — ${nextApptMeta.badgeLabel}`,
+        `Séance au Centre ReForme le ${nextApptMeta.fullDateLabel} à ${nextApptMeta.timeLabel}.`,
+        `rdv_${patient.id}_${nextAppointment.id}_${todayStr}`
+      );
+    }
+    if (!hasLoggedEvaToday) {
+      triggerBrowserNotificationIfAllowed(
+        'Suivi douleur EVA du jour',
+        'Prenez 10 secondes pour noter votre niveau de douleur (1 à 10) sur votre Espace Patient.',
+        `eva_${patient.id}_${todayStr}`
+      );
+    }
+    if (unreadClinicNotifs.length > 0) {
+      const latestUnread = unreadClinicNotifs[0];
+      triggerBrowserNotificationIfAllowed(
+        latestUnread.title,
+        latestUnread.message,
+        `clinic_${latestUnread.id}`
+      );
+    }
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 pb-20 font-sans">
@@ -740,7 +919,199 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
             </h1>
             <p className="text-sm text-slate-500 font-medium mt-0.5">Bonjour, {patient.prenom}</p>
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1.5" ref={notifDropdownRef}>
+            <PWAInstallButton variant="compact" />
+            {/* Patient Notification Bell */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setIsNotifOpen((prev) => !prev)}
+                className={`relative p-2 rounded-full transition-colors ${
+                  isNotifOpen
+                    ? 'bg-amber-100 text-amber-700'
+                    : activeReminderCount > 0
+                    ? 'bg-amber-50 text-amber-600 hover:bg-amber-100'
+                    : 'bg-slate-50 text-slate-500 hover:bg-slate-100 hover:text-slate-800'
+                }`}
+                title="Mes notifications & rappels"
+              >
+                <Bell className={`h-4 w-4 ${unreadClinicNotifs.length > 0 ? 'animate-wiggle' : ''}`} />
+                {activeReminderCount > 0 && (
+                  <span className="absolute -top-1 -right-1 h-4 min-w-4 px-1 rounded-full bg-rose-500 text-white text-[10px] font-black flex items-center justify-center ring-2 ring-white">
+                    {activeReminderCount}
+                  </span>
+                )}
+              </button>
+
+              {isNotifOpen && (
+                <div className="absolute right-0 mt-2 w-[320px] sm:w-[370px] max-w-[calc(100vw-2rem)] bg-white rounded-2xl shadow-2xl border border-slate-200 z-50 overflow-hidden">
+                  <div className="p-3.5 bg-slate-900 text-white flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <BellRing className="h-4 w-4 text-amber-400" />
+                      <div>
+                        <h3 className="text-xs font-bold">Mes Rappels & Notifications</h3>
+                        <p className="text-[10px] text-slate-400">Suivi EVA & prochains rendez-vous</p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {unreadClinicNotifs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleMarkClinicNotifsRead(unreadClinicNotifs.map((n) => n.id))}
+                          className="text-[10px] font-bold text-mint-300 hover:text-mint-200 px-2 py-1 rounded bg-white/10"
+                        >
+                          Tout lire
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setIsNotifOpen(false)}
+                        className="p-1 text-slate-400 hover:text-white"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="max-h-[380px] overflow-y-auto divide-y divide-slate-100 p-2 space-y-2">
+                    {/* Browser notification opt-in bar */}
+                    {browserNotifPermission === 'default' && (
+                      <div className="p-2.5 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-between gap-2">
+                        <div className="text-[11px] text-indigo-900 leading-snug">
+                          <p className="font-bold">Activer les alertes sur cet appareil</p>
+                          <p className="text-[10px] text-indigo-700">Recevez un rappel automatique avant vos RDV.</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleEnableBrowserNotifications}
+                          className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold shrink-0"
+                        >
+                          Activer
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Auto EVA encouragement item */}
+                    {!hasLoggedEvaToday ? (
+                      <div className="p-3 rounded-xl bg-rose-50/70 border border-rose-200 space-y-2">
+                        <div className="flex items-start gap-2.5">
+                          <div className="h-7 w-7 rounded-lg bg-rose-500 text-white flex items-center justify-center shrink-0">
+                            <HeartPulse className="h-4 w-4" />
+                          </div>
+                          <div className="flex-1">
+                            <p className="text-xs font-bold text-rose-950">Notez votre douleur (Échelle EVA)</p>
+                            <p className="text-[11px] text-rose-800 mt-0.5 leading-relaxed">
+                              {nextApptMeta && nextApptMeta.diffDays <= 1
+                                ? "Votre séance approche : renseignez votre score EVA avant votre rendez-vous."
+                                : "Prenez 10 secondes pour évaluer votre douleur aujourd'hui (1 à 10)."}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={scrollToEvaSection}
+                          className="w-full py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors"
+                        >
+                          Remplir mon score EVA →
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200 flex items-center gap-2 text-xs text-emerald-800">
+                        <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                        <span>Score EVA du jour enregistré ({todayPainLog?.score}/10). Bravo !</span>
+                      </div>
+                    )}
+
+                    {/* Auto Next Appointment Reminder */}
+                    {nextAppointment && nextApptMeta && (
+                      <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200 space-y-2">
+                        <div className="flex items-start gap-2.5">
+                          <div className="h-7 w-7 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0">
+                            <Calendar className="h-4 w-4" />
+                          </div>
+                          <div className="flex-1">
+                            <div className="flex items-center justify-between gap-1">
+                              <p className="text-xs font-bold text-blue-950">Prochain rendez-vous</p>
+                              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-blue-600 text-white">
+                                {nextApptMeta.badgeLabel}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-blue-900 font-semibold mt-0.5 capitalize">
+                              {nextApptMeta.fullDateLabel} à {nextApptMeta.timeLabel}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => downloadRdvCalendarIcs(nextAppointment, `${patient.prenom} ${patient.nom}`)}
+                          className="w-full py-1.5 rounded-lg bg-white hover:bg-blue-50 border border-blue-200 text-blue-700 text-[11px] font-bold flex items-center justify-center gap-1.5"
+                        >
+                          <CalendarPlus className="h-3.5 w-3.5" />
+                          Ajouter à mon calendrier (.ics)
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Clinic-sent custom notifications */}
+                    {clinicNotifications.length > 0 && (
+                      <div className="space-y-1.5 pt-1">
+                        <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider px-1">
+                          Messages du cabinet ({clinicNotifications.length})
+                        </p>
+                        {clinicNotifications.slice(0, 8).map((notif) => {
+                          const isUnread = !notif.readAt;
+                          return (
+                            <div
+                              key={notif.id}
+                              className={`p-2.5 rounded-xl border text-xs space-y-1.5 ${
+                                isUnread
+                                  ? 'bg-amber-50/80 border-amber-200'
+                                  : 'bg-slate-50/70 border-slate-100 opacity-80'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <span className="font-bold text-slate-900 flex items-center gap-1.5">
+                                  {isUnread && <span className="h-2 w-2 rounded-full bg-amber-500 shrink-0" />}
+                                  {notif.title}
+                                </span>
+                                <span className="text-[10px] text-slate-400 shrink-0">
+                                  {new Date(notif.createdAt).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-700 leading-relaxed">{notif.message}</p>
+                              <div className="flex items-center justify-between pt-0.5">
+                                {notif.type === 'eva_encouragement' && !hasLoggedEvaToday ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      handleMarkClinicNotifsRead([notif.id]);
+                                      scrollToEvaSection();
+                                    }}
+                                    className="text-[11px] font-bold text-rose-600 hover:underline"
+                                  >
+                                    Noter mon score EVA →
+                                  </button>
+                                ) : <span />}
+                                {isUnread && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleMarkClinicNotifsRead([notif.id])}
+                                    className="text-[10px] font-semibold text-slate-500 hover:text-slate-800 flex items-center gap-1"
+                                  >
+                                    <Check className="h-3 w-3" /> Lu
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <button 
               onClick={() => setIsPasswordModalOpen(true)} 
               className="p-2 text-slate-400 hover:text-mint-600 bg-slate-50 hover:bg-mint-50 rounded-full transition-colors"
@@ -879,6 +1250,151 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
 
             {/* Notifications & Demandes en attente */}
             <div className="space-y-3">
+              <PWAInstallButton variant="banner" />
+
+              {/* Notifications personnalisées envoyées par le cabinet */}
+              {unreadClinicNotifs.slice(0, 2).map((notif) => (
+                <div
+                  key={notif.id}
+                  className={`rounded-2xl p-4 border shadow-xs flex items-start gap-3 ${
+                    notif.type === 'eva_encouragement'
+                      ? 'bg-gradient-to-r from-rose-50 to-amber-50 border-rose-200'
+                      : 'bg-gradient-to-r from-blue-50 to-indigo-50 border-blue-200'
+                  }`}
+                >
+                  <div
+                    className={`h-9 w-9 rounded-xl flex items-center justify-center flex-shrink-0 text-white shadow-xs ${
+                      notif.type === 'eva_encouragement' ? 'bg-rose-500' : 'bg-blue-600'
+                    }`}
+                  >
+                    {notif.type === 'eva_encouragement' ? (
+                      <HeartPulse className="h-4 w-4" />
+                    ) : (
+                      <BellRing className="h-4 w-4" />
+                    )}
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                          Message du cabinet • {notif.createdBy || 'ReForme Center'}
+                        </span>
+                        <h3 className="font-bold text-sm text-slate-900 mt-0.5">{notif.title}</h3>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleMarkClinicNotifsRead([notif.id])}
+                        className="p-1 text-slate-400 hover:text-slate-700 rounded-lg"
+                        title="Marquer comme lu"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                    <p className="text-xs text-slate-700 mt-1 leading-relaxed">{notif.message}</p>
+                    <div className="flex flex-wrap items-center gap-2 mt-2.5">
+                      {notif.type === 'eva_encouragement' && !hasLoggedEvaToday && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={() => {
+                            handleMarkClinicNotifsRead([notif.id]);
+                            scrollToEvaSection();
+                          }}
+                          className="h-7 px-3 text-xs bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-lg"
+                        >
+                          Remplir mon score EVA
+                        </Button>
+                      )}
+                      {notif.type === 'rdv_reminder' && nextAppointment && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            handleMarkClinicNotifsRead([notif.id]);
+                            downloadRdvCalendarIcs(nextAppointment, `${patient.prenom} ${patient.nom}`);
+                          }}
+                          className="h-7 px-3 text-xs bg-white border-blue-200 text-blue-700 hover:bg-blue-50 font-bold rounded-lg"
+                        >
+                          <CalendarPlus className="h-3.5 w-3.5 mr-1" />
+                          Ajouter à mon calendrier
+                        </Button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleMarkClinicNotifsRead([notif.id])}
+                        className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 px-2 py-1"
+                      >
+                        J'ai compris
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+
+              {/* Rappel d'encouragement quotidien pour le score EVA */}
+              {!hasLoggedEvaToday && !evaDismissedToday && (
+                <div className="bg-gradient-to-r from-rose-50 via-orange-50/70 to-amber-50 border border-rose-200/90 rounded-2xl p-4 shadow-xs">
+                  <div className="flex items-start gap-3">
+                    <div className="h-9 w-9 rounded-xl bg-rose-500 text-white flex items-center justify-center flex-shrink-0 shadow-xs">
+                      <Sparkles className="h-4 w-4" />
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <span className="inline-block text-[10px] font-black uppercase tracking-wider text-rose-700 bg-rose-100 px-2 py-0.5 rounded-full">
+                            Suivi douleur EVA du jour
+                          </span>
+                          <h3 className="font-bold text-sm text-slate-900 mt-1">
+                            Comment vous sentez-vous aujourd'hui ?
+                          </h3>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEvaDismissedToday(true);
+                            try {
+                              localStorage.setItem(`reforme_eva_banner_dismissed_${todayStr}`, '1');
+                            } catch {}
+                          }}
+                          className="p-1 text-slate-400 hover:text-slate-700 rounded-lg"
+                          title="Masquer pour aujourd'hui"
+                        >
+                          <X className="h-4 w-4" />
+                        </button>
+                      </div>
+                      <p className="text-xs text-slate-700 mt-1 leading-relaxed">
+                        {nextApptMeta && nextApptMeta.diffDays <= 1
+                          ? `Votre prochaine séance a lieu ${nextApptMeta.diffDays === 0 ? "aujourd'hui" : 'demain'} : notez votre score EVA (1 à 10) pour aider votre kiné à préparer votre soin.`
+                          : painLogs.length > 0
+                          ? `Vous avez déjà ${painLogs.length} évaluation${painLogs.length > 1 ? 's' : ''} enregistrée${painLogs.length > 1 ? 's' : ''}. Prenez 10 secondes pour noter votre douleur du jour !`
+                          : `Prenez 10 secondes pour noter votre niveau de douleur sur l'échelle EVA : votre score est synchronisé en direct avec votre kinésithérapeute.`}
+                      </p>
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={scrollToEvaSection}
+                          className="h-8 px-3.5 text-xs bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl shadow-xs"
+                        >
+                          <HeartPulse className="h-3.5 w-3.5 mr-1.5" />
+                          Remplir mon score EVA maintenant
+                        </Button>
+                        {browserNotifPermission === 'default' && (
+                          <button
+                            type="button"
+                            onClick={handleEnableBrowserNotifications}
+                            className="text-[11px] font-semibold text-indigo-700 hover:underline px-2 py-1 flex items-center gap-1"
+                          >
+                            <Bell className="h-3 w-3" /> Activer les rappels
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Demandes en cours de traitement par le secrétariat */}
               {pendingRequests.map((req) => {
                 const isReport = req.notes_seance?.includes('REPORT');
@@ -956,19 +1472,40 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
               )}
 
               {/* Prochaine séance planifiée */}
-              {nextAppointment ? (
-                <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm hover:border-slate-300 transition-all">
+              {nextAppointment && nextApptMeta ? (
+                <div className={`rounded-2xl p-4 shadow-sm transition-all border ${
+                  nextApptMeta.urgency === 'today'
+                    ? 'bg-gradient-to-br from-emerald-50 via-white to-teal-50/40 border-emerald-300 ring-1 ring-emerald-200'
+                    : nextApptMeta.urgency === 'tomorrow'
+                    ? 'bg-gradient-to-br from-blue-50 via-white to-indigo-50/40 border-blue-300'
+                    : 'bg-white border-slate-200 hover:border-slate-300'
+                }`}>
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-start gap-3">
-                      <div className="h-10 w-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center flex-shrink-0 font-bold">
+                      <div className={`h-10 w-10 rounded-xl flex items-center justify-center flex-shrink-0 font-bold ${
+                        nextApptMeta.urgency === 'today'
+                          ? 'bg-emerald-600 text-white shadow-xs'
+                          : 'bg-blue-50 text-blue-600'
+                      }`}>
                         <Calendar className="h-5 w-5" />
                       </div>
                       <div>
-                        <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                          Prochaine séance confirmée
-                        </span>
-                        <p className="text-sm font-black text-slate-900 mt-0.5 capitalize">
-                          {parseClinicDate(nextAppointment.date_heure).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' })} à {parseClinicDate(nextAppointment.date_heure).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                            Prochaine séance confirmée
+                          </span>
+                          <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
+                            nextApptMeta.urgency === 'today'
+                              ? 'bg-emerald-600 text-white'
+                              : nextApptMeta.urgency === 'tomorrow'
+                              ? 'bg-blue-600 text-white'
+                              : 'bg-blue-100 text-blue-800'
+                          }`}>
+                            {nextApptMeta.badgeLabel}
+                          </span>
+                        </div>
+                        <p className="text-sm font-black text-slate-900 mt-1 capitalize">
+                          {nextApptMeta.fullDateLabel} à {nextApptMeta.timeLabel}
                         </p>
                         <p className="text-xs text-slate-500 mt-0.5">
                           {nextAppointment.notes_seance?.replace(/\[DEMANDE.*?\]/g, '') || 'Séance de kinésithérapie'}
@@ -977,8 +1514,18 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                     </div>
                   </div>
 
-                  {/* Bouton pour demander le report / changement */}
-                  <div className="mt-3 pt-3 border-t border-slate-100 flex justify-end">
+                  {/* Actions : Ajouter au calendrier & Demander un report */}
+                  <div className="mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => downloadRdvCalendarIcs(nextAppointment, `${patient.prenom} ${patient.nom}`)}
+                      className="text-xs font-bold text-blue-700 border-blue-200 hover:bg-blue-50 h-8 rounded-xl flex items-center gap-1.5"
+                    >
+                      <CalendarPlus className="h-3.5 w-3.5" />
+                      Ajouter à l'agenda
+                    </Button>
                     <Button
                       type="button"
                       variant="outline"
@@ -993,7 +1540,7 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                       className="text-xs font-bold text-slate-700 hover:text-purple-700 hover:bg-purple-50 hover:border-purple-200 h-8 rounded-xl flex items-center gap-1.5"
                     >
                       <Clock className="h-3.5 w-3.5 text-purple-600" />
-                      Demander un report / changer de date
+                      Demander un report
                     </Button>
                   </div>
                 </div>
@@ -1055,7 +1602,14 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
             </div>
 
             {/* Suivi Quotidien de la Douleur (Échelle EVA 1 à 10) */}
-            <section className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
+            <section
+              ref={evaSectionRef}
+              className={`bg-white rounded-2xl shadow-sm border overflow-hidden transition-all duration-500 ${
+                evaHighlight
+                  ? 'border-rose-400 ring-4 ring-rose-500/20'
+                  : 'border-slate-100'
+              }`}
+            >
               <div className="p-4 border-b border-slate-50 flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
                   <div className="h-8 w-8 rounded-xl bg-rose-50 text-rose-500 flex items-center justify-center font-bold">
@@ -1066,7 +1620,7 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                     <p className="text-[11px] text-slate-500">Échelle EVA de 1 (très faible) à 10 (insupportable)</p>
                   </div>
                 </div>
-                {painLogs.find(p => p.date && p.date.startsWith(new Date().toISOString().split('T')[0])) && (
+                {hasLoggedEvaToday && (
                   <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-100">
                     <CheckCircle className="h-3 w-3" /> Noté
                   </span>
@@ -1154,7 +1708,7 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                     disabled={painSaving}
                     className="flex-1 bg-mint-600 hover:bg-mint-700 text-white font-medium text-xs py-2 h-9 rounded-xl shadow-sm"
                   >
-                    {painSaving ? 'Enregistrement...' : painLogs.some(p => p.date && p.date.startsWith(new Date().toISOString().split('T')[0])) ? "Mettre à jour l'évaluation du jour" : "Valider mon niveau de douleur"}
+                    {painSaving ? 'Enregistrement...' : hasLoggedEvaToday ? "Mettre à jour l'évaluation du jour" : "Valider mon niveau de douleur"}
                   </Button>
 
                   {painLogs.length > 0 && (

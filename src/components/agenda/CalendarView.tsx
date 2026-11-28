@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { format, addDays, subDays, startOfWeek, isSameDay, setHours, setMinutes, isSameMonth } from 'date-fns';
 import { fr } from 'date-fns/locale';
-import { ChevronLeft, ChevronRight, Calendar as CalendarIcon, Clock, User, Plus, CreditCard, Wallet, CheckCircle, Search, AlertCircle, ArrowLeft, ArrowRight, Bell, FolderOpen, Trophy, Lock, ShieldCheck, Edit2, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Calendar as CalendarIcon, Clock, User, Plus, CreditCard, Wallet, CheckCircle, Search, AlertCircle, ArrowLeft, ArrowRight, Bell, FolderOpen, Trophy, Lock, ShieldCheck, Edit2, X, MessageCircle, Send, HeartPulse } from 'lucide-react';
 import { supabase } from '@/lib/supabaseClient';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -22,6 +22,10 @@ import {
   getActivePathologySummary,
   PatientPathologyEpisode,
 } from '@/lib/pathologyUtils';
+import {
+  sendPatientNotification,
+  buildRdvWhatsAppUrl,
+} from '@/lib/patientNotificationsService';
 
 interface Patient {
   id: string;
@@ -116,6 +120,8 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
   const [showEditMotifDropdown, setShowEditMotifDropdown] = useState(false);
   const [currentTime, setCurrentTime] = useState(() => getMoroccoNow());
   const [isMobile, setIsMobile] = useState(false);
+  const [agendaNotifStatus, setAgendaNotifStatus] = useState<string>('');
+  const [agendaNotifSending, setAgendaNotifSending] = useState<boolean>(false);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
   // Setup grid (Lundi à Samedi, 8h à 20h)
@@ -1483,6 +1489,114 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
                   <FolderOpen className="h-4 w-4" />
                   Voir le dossier
                 </Button>
+              )}
+            </div>
+          )}
+
+          {/* Rappel patient : Prochain RDV & Encouragement EVA */}
+          {selectedAppointment && selectedAppointment.patient_id && selectedAppointment.statut !== 'Annulé' && (
+            <div className="bg-blue-50/60 border border-blue-200/80 rounded-2xl p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-blue-950">
+                  <Bell className="h-3.5 w-3.5 text-blue-600" />
+                  <span>Notifier le patient (RDV &amp; Score EVA)</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={agendaNotifSending}
+                    onClick={async () => {
+                      if (!selectedAppointment?.patient_id) return;
+                      setAgendaNotifSending(true);
+                      setAgendaNotifStatus('');
+                      const d = parseClinicDate(selectedAppointment.date_heure);
+                      const dateLbl = d.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
+                      const timeLbl = d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+                      const res = await sendPatientNotification({
+                        patientId: selectedAppointment.patient_id,
+                        patientTelephone: selectedAppointment.patients?.telephone,
+                        type: 'rdv_reminder',
+                        title: `Rappel RDV : ${dateLbl} à ${timeLbl}`,
+                        message: `Votre séance au Centre ReForme est prévue le ${dateLbl} à ${timeLbl}. Pensez à noter votre score de douleur EVA avant votre arrivée !`,
+                        createdBy: 'Agenda ReForme',
+                        appointmentId: selectedAppointment.id,
+                        appointmentDate: selectedAppointment.date_heure,
+                      });
+                      setAgendaNotifSending(false);
+                      setAgendaNotifStatus(
+                        res.success
+                          ? 'Notification RDV + EVA envoyée sur le portail du patient !'
+                          : res.error || "Erreur d'envoi."
+                      );
+                      setTimeout(() => setAgendaNotifStatus(''), 4000);
+                    }}
+                    className="h-7 px-2.5 text-[11px] font-bold bg-white border-blue-200 text-blue-700 hover:bg-blue-100 gap-1"
+                  >
+                    <Send className="h-3 w-3" />
+                    {agendaNotifSending ? 'Envoi...' : 'Portail (RDV + EVA)'}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={agendaNotifSending}
+                    onClick={async () => {
+                      if (!selectedAppointment?.patient_id) return;
+                      setAgendaNotifSending(true);
+                      setAgendaNotifStatus('');
+                      const res = await sendPatientNotification({
+                        patientId: selectedAppointment.patient_id,
+                        patientTelephone: selectedAppointment.patients?.telephone,
+                        type: 'eva_encouragement',
+                        title: 'Pensez à noter votre douleur (Échelle EVA)',
+                        message: `Bonjour ${selectedAppointment.patients?.prenom || ''}, prenez 10 secondes pour renseigner votre score EVA (1 à 10) sur votre Espace Patient.`,
+                        createdBy: 'Votre kinésithérapeute',
+                      });
+                      setAgendaNotifSending(false);
+                      setAgendaNotifStatus(
+                        res.success
+                          ? 'Encouragement EVA envoyé sur le portail du patient !'
+                          : res.error || "Erreur d'envoi."
+                      );
+                      setTimeout(() => setAgendaNotifStatus(''), 4000);
+                    }}
+                    className="h-7 px-2.5 text-[11px] font-bold bg-white border-rose-200 text-rose-700 hover:bg-rose-50 gap-1"
+                  >
+                    <HeartPulse className="h-3 w-3" />
+                    Encourager EVA
+                  </Button>
+                  {(() => {
+                    const waUrl = buildRdvWhatsAppUrl(
+                      {
+                        nom: selectedAppointment.patients?.nom,
+                        prenom: selectedAppointment.patients?.prenom,
+                        telephone: selectedAppointment.patients?.telephone,
+                      },
+                      selectedAppointment.date_heure,
+                      selectedAppointment.notes_seance
+                    );
+                    if (!waUrl) return null;
+                    return (
+                      <a
+                        href={waUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors"
+                        title="Envoyer un rappel RDV + EVA sur WhatsApp"
+                      >
+                        <MessageCircle className="h-3 w-3" />
+                        WhatsApp
+                      </a>
+                    );
+                  })()}
+                </div>
+              </div>
+              {agendaNotifStatus && (
+                <p className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                  {agendaNotifStatus}
+                </p>
               )}
             </div>
           )}

@@ -4,6 +4,7 @@ import { Menu, Clock, Edit2, Check } from 'lucide-react';
 import { Button } from '../ui/button';
 import { Modal } from '../ui/modal';
 import { NotificationCenter } from '../notifications/NotificationCenter';
+import { PWAInstallButton } from '../pwa/PWAInstallButton';
 import {
   getMoroccoTimeStr,
   getMoroccoNow,
@@ -123,6 +124,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
             <div className="h-5 w-px bg-slate-200" />
 
             {/* Notification Bell */}
+            <PWAInstallButton variant="compact" />
             <NotificationCenter />
           </div>
         </header>
@@ -143,6 +145,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
               <span>{moroccoTime}</span>
               <Edit2 className="h-2.5 w-2.5 text-slate-400" />
             </button>
+            <PWAInstallButton variant="compact" />
             <NotificationCenter />
             <Button variant="ghost" size="icon" onClick={() => setSidebarOpen(true)}>
               <Menu className="h-6 w-6" />

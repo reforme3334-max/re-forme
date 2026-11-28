@@ -19,6 +19,7 @@ import { SELECT_PATIENT_EVENT, SelectPatientEventDetail } from './lib/patientNav
 import { Activity, Lock, Eye, EyeOff, CheckCircle, AlertCircle } from 'lucide-react';
 import { Card, CardContent } from './components/ui/card';
 import { Button } from './components/ui/button';
+import { OfflineIndicator } from './components/pwa/OfflineIndicator';
 
 export default function App() {
   const [currentRoute, setCurrentRoute] = useState('login');
@@ -286,6 +287,7 @@ export default function App() {
             </CardContent>
           </Card>
         </div>
+        <OfflineIndicator />
       </div>
     );
   }
@@ -340,7 +342,12 @@ export default function App() {
   };
 
   if (currentRoute === 'login') {
-    return <LoginPage />;
+    return (
+      <>
+        <LoginPage />
+        <OfflineIndicator />
+      </>
+    );
   }
 
   return (
@@ -358,6 +365,7 @@ export default function App() {
           {renderContent()}
         </Layout>
       )}
+      <OfflineIndicator />
     </AppointmentNotificationsProvider>
   );
 }

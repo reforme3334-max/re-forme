@@ -3,6 +3,7 @@ import { supabase, supabaseUrl, supabaseAnonKey, clearStoredAuthSession } from '
 import { Activity, Lock, Mail, AlertCircle, CheckCircle, Eye, EyeOff, ArrowRight, LogOut } from 'lucide-react';
 import { Card, CardContent } from '../components/ui/card';
 import { Button } from '../components/ui/button';
+import { PWAInstallButton } from '../components/pwa/PWAInstallButton';
 import {
   OWNER_RECOVERY_EMAIL,
   ensureStaffAuthAccountForRecovery,
@@ -578,6 +579,8 @@ export function LoginPage() {
             </form>
           </CardContent>
         </Card>
+
+        <PWAInstallButton variant="banner" className="mt-5" />
 
         <p className="text-center text-sm text-slate-500 mt-8">
           © {new Date().getFullYear()} Re Forme Center. Tous droits réservés.

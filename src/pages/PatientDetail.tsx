@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { User, Phone, Mail, Calendar, FileText, Clock, Activity, Plus, Minus, Check, X, ArrowLeft, Download, AlertCircle, FileSpreadsheet, Key, CheckCircle2, Trash2, MapPin, ShieldAlert, Play, Camera, HeartPulse, ExternalLink, Edit2, RefreshCw, Trophy, Lock, Wallet, LayoutTemplate, Eye, EyeOff } from 'lucide-react';
+import { User, Phone, Mail, Calendar, FileText, Clock, Activity, Plus, Minus, Check, X, ArrowLeft, Download, AlertCircle, FileSpreadsheet, Key, CheckCircle2, Trash2, MapPin, ShieldAlert, Play, Camera, HeartPulse, ExternalLink, Edit2, RefreshCw, Trophy, Lock, Wallet, LayoutTemplate, Eye, EyeOff, Bell, MessageCircle, Send } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Badge } from '../components/ui/badge';
@@ -43,6 +43,11 @@ import {
   savePathologiesToPatientNotes,
   PatientPathologyEpisode,
 } from '../lib/pathologyUtils';
+import {
+  sendPatientNotification,
+  buildEvaWhatsAppUrl,
+  buildRdvWhatsAppUrl,
+} from '../lib/patientNotificationsService';
 
 interface PatientDetailProps {
   patientId?: string;
@@ -82,6 +87,8 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
   const [practitionerPainLoading, setPractitionerPainLoading] = useState<boolean>(false);
   const [confirmDeletePainId, setConfirmDeletePainId] = useState<string | null>(null);
   const [confirmDeleteExerciseId, setConfirmDeleteExerciseId] = useState<string | null>(null);
+  const [notifSendingType, setNotifSendingType] = useState<'eva' | 'rdv' | null>(null);
+  const [notifFeedback, setNotifFeedback] = useState<{ target: 'eva' | 'rdv'; type: 'success' | 'error'; text: string } | null>(null);
 
   const [isAccessModalOpen, setIsAccessModalOpen] = useState(false);
   const [accessPassword, setAccessPassword] = useState('');
@@ -642,6 +649,71 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
     if (patient) {
       await savePainLogsForPatient(patient.id, updated, patient.telephone);
     }
+  };
+
+  const handleNotifyPatientEva = async () => {
+    if (!patient?.id) return;
+    setNotifSendingType('eva');
+    setNotifFeedback(null);
+    const res = await sendPatientNotification({
+      patientId: patient.id,
+      patientTelephone: patient.telephone,
+      type: 'eva_encouragement',
+      title: 'Évaluez votre douleur du jour (Échelle EVA)',
+      message: `Bonjour ${patient.prenom}, pensez à noter votre niveau de douleur aujourd'hui sur votre Espace Patient afin que votre kinésithérapeute suive votre évolution.`,
+      createdBy: 'Votre kinésithérapeute',
+    });
+    setNotifSendingType(null);
+    if (res.success) {
+      setNotifFeedback({
+        target: 'eva',
+        type: 'success',
+        text: 'Notification envoyée sur le portail du patient !',
+      });
+    } else {
+      setNotifFeedback({
+        target: 'eva',
+        type: 'error',
+        text: res.error || "Impossible d'envoyer la notification.",
+      });
+    }
+    setTimeout(() => setNotifFeedback(null), 4500);
+  };
+
+  const handleNotifyPatientNextRdv = async (nextAppt: any) => {
+    if (!patient?.id || !nextAppt) return;
+    setNotifSendingType('rdv');
+    setNotifFeedback(null);
+    const d = parseClinicDate(nextAppt.date_heure);
+    const dateLabel = d.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
+    const timeLabel = d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+    const cleanMotif = parseAppointmentNoteMetadata(nextAppt.notes_seance).cleanText;
+
+    const res = await sendPatientNotification({
+      patientId: patient.id,
+      patientTelephone: patient.telephone,
+      type: 'rdv_reminder',
+      title: `Rappel RDV : ${dateLabel} à ${timeLabel}`,
+      message: `Votre prochaine séance${cleanMotif ? ` (${cleanMotif})` : ''} est confirmée pour le ${dateLabel} à ${timeLabel}. Pensez à noter votre score EVA avant la séance !`,
+      createdBy: 'Secrétariat ReForme',
+      appointmentId: nextAppt.id,
+      appointmentDate: nextAppt.date_heure,
+    });
+    setNotifSendingType(null);
+    if (res.success) {
+      setNotifFeedback({
+        target: 'rdv',
+        type: 'success',
+        text: 'Rappel de rendez-vous envoyé sur le portail du patient !',
+      });
+    } else {
+      setNotifFeedback({
+        target: 'rdv',
+        type: 'error',
+        text: res.error || "Impossible d'envoyer le rappel.",
+      });
+    }
+    setTimeout(() => setNotifFeedback(null), 4500);
   };
 
   if (loading) {
@@ -2182,7 +2254,35 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
                     <p className="text-xs text-slate-500">Diagramme et historique synchronisés entre l'espace patient, l'administrateur et le secrétariat</p>
                   </div>
                 </div>
-                <div className="flex items-center gap-2 self-end sm:self-center">
+                <div className="flex flex-wrap items-center gap-2 self-end sm:self-center">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={notifSendingType === 'eva'}
+                    onClick={handleNotifyPatientEva}
+                    title="Envoyer une notification sur l'Espace Patient pour l'encourager à remplir son score EVA"
+                    className="h-8 px-2.5 text-xs font-bold text-rose-700 border-rose-200 bg-rose-50/70 hover:bg-rose-100 gap-1"
+                  >
+                    <Bell className="h-3.5 w-3.5" />
+                    {notifSendingType === 'eva' ? 'Envoi...' : 'Encourager (Portail)'}
+                  </Button>
+                  {(() => {
+                    const waUrl = buildEvaWhatsAppUrl(patient);
+                    if (!waUrl) return null;
+                    return (
+                      <a
+                        href={waUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors"
+                        title="Envoyer un message d'encouragement EVA sur WhatsApp"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        WhatsApp
+                      </a>
+                    );
+                  })()}
                   <Button
                     variant="ghost"
                     size="sm"
@@ -2203,6 +2303,18 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
                 </div>
               </CardHeader>
               <CardContent className="pt-4">
+                {notifFeedback?.target === 'eva' && (
+                  <div
+                    className={`mb-3 p-2.5 rounded-xl text-xs font-semibold flex items-center gap-2 border ${
+                      notifFeedback.type === 'success'
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : 'bg-rose-50 text-rose-800 border-rose-200'
+                    }`}
+                  >
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span>{notifFeedback.text}</span>
+                  </div>
+                )}
                 {painLogs.length === 0 ? (
                   <div className="text-center py-6 bg-slate-50 rounded-xl border border-dashed border-slate-200">
                     <HeartPulse className="h-8 w-8 text-slate-300 mx-auto mb-2" />
@@ -2394,14 +2506,17 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                {appointments.filter(a => parseClinicDate(a.date_heure) > getMoroccoNow()).length > 0 ? (
+                {appointments.filter(a => a.statut !== 'Annulé' && parseClinicDate(a.date_heure) > getMoroccoNow()).length > 0 ? (
                   (() => {
-                    const next = appointments.filter(a => parseClinicDate(a.date_heure) > getMoroccoNow()).sort((a,b) => parseClinicDate(a.date_heure).getTime() - parseClinicDate(b.date_heure).getTime())[0];
+                    const next = appointments
+                      .filter(a => a.statut !== 'Annulé' && parseClinicDate(a.date_heure) > getMoroccoNow())
+                      .sort((a,b) => parseClinicDate(a.date_heure).getTime() - parseClinicDate(b.date_heure).getTime())[0];
+                    const rdvWaUrl = buildRdvWhatsAppUrl(patient, next.date_heure, next.notes_seance);
                     return (
-                      <div className="p-4 bg-white rounded-xl border border-indigo-100 shadow-sm">
+                      <div className="p-4 bg-white rounded-xl border border-indigo-100 shadow-sm space-y-3">
                         <div className="flex items-start justify-between gap-2">
                           <div>
-                            <p className="font-black text-indigo-900 text-base">
+                            <p className="font-black text-indigo-900 text-base capitalize">
                               {parseClinicDate(next.date_heure).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' })}
                             </p>
                             <p className="text-sm text-indigo-600 mt-1 font-bold">
@@ -2419,7 +2534,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
                             Modifier l'heure
                           </Button>
                         </div>
-                        <div className="mt-3 pt-3 border-t border-indigo-50 flex items-center justify-between">
+                        <div className="pt-3 border-t border-indigo-50 flex items-center justify-between">
                           <span className="text-[10px] font-bold text-indigo-400 uppercase tracking-widest">
                             Durée : {next.duree || 30} min
                           </span>
@@ -2430,6 +2545,43 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
                             })()}
                           </span>
                         </div>
+                        <div className="pt-2.5 border-t border-indigo-50 flex flex-wrap items-center gap-2">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={notifSendingType === 'rdv'}
+                            onClick={() => handleNotifyPatientNextRdv(next)}
+                            className="flex-1 h-8 text-xs font-bold text-indigo-700 border-indigo-200 bg-indigo-50/70 hover:bg-indigo-100 gap-1.5"
+                          >
+                            <Send className="h-3 w-3" />
+                            {notifSendingType === 'rdv' ? 'Envoi...' : 'Notifier (Portail)'}
+                          </Button>
+                          {rdvWaUrl && (
+                            <a
+                              href={rdvWaUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors"
+                              title="Envoyer un rappel de RDV sur WhatsApp"
+                            >
+                              <MessageCircle className="h-3.5 w-3.5" />
+                              WhatsApp
+                            </a>
+                          )}
+                        </div>
+                        {notifFeedback?.target === 'rdv' && (
+                          <div
+                            className={`p-2 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 border ${
+                              notifFeedback.type === 'success'
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-rose-50 text-rose-800 border-rose-200'
+                            }`}
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                            <span>{notifFeedback.text}</span>
+                          </div>
+                        )}
                       </div>
                     );
                   })()

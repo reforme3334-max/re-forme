@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Users, Wallet, Activity, AlertCircle, Send, Calendar, Lock, Mail, AlertTriangle, Phone, Clock, Bell, ArrowRight, Check, HeartPulse, BarChart3, CalendarDays, TrendingUp, TrendingDown } from 'lucide-react';
+import { Users, Wallet, Activity, AlertCircle, Send, Calendar, Lock, Mail, AlertTriangle, Phone, Clock, Bell, ArrowRight, Check, HeartPulse, BarChart3, CalendarDays, TrendingUp, TrendingDown, MessageCircle, Sparkles } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import { LineChart, Line, PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts';
 import { supabase } from '../lib/supabaseClient';
@@ -27,6 +27,15 @@ import {
   parseAppointmentNoteMetadata,
   getActivePathologySummary,
 } from '../lib/pathologyUtils';
+import {
+  parsePainLogsFromPatient,
+  extractPainDayKey,
+} from '../lib/exercisesService';
+import {
+  sendPatientNotification,
+  buildEvaWhatsAppUrl,
+  buildRdvWhatsAppUrl,
+} from '../lib/patientNotificationsService';
 
 // Components
 const StatCard = ({ title, value, icon: Icon, description, colorClass = "text-indigo-600", bgClass = "bg-indigo-50", trend, trendType = "positive" }: any) => {
@@ -446,6 +455,109 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
   const [sessionStatsDayRange, setSessionStatsDayRange] = useState<14 | 30>(14);
   const [sessionStatsTherapist, setSessionStatsTherapist] = useState<string>('all');
   const [dashboardNotice, setDashboardNotice] = useState<string>('');
+  const [reminderTab, setReminderTab] = useState<'rdv' | 'eva'>('rdv');
+  const [sentReminderIds, setSentReminderIds] = useState<Record<string, boolean>>({});
+  const [batchSendingType, setBatchSendingType] = useState<'rdv' | 'eva' | null>(null);
+
+  const patientReminderData = useMemo(() => {
+    const now = getMoroccoNow();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const patientsMap = new Map<string, any>(
+      (rawData.patients || []).map((p: any) => [p.id, p])
+    );
+
+    // 1. Prochains RDV (Aujourd'hui & Demain)
+    const upcomingRdvReminders = (rawData.appointments || [])
+      .filter((a: any) => {
+        if (!a.patient_id || a.statut === 'Annulé' || a.statut === 'En attente' || a.statut === 'Effectué' || a.statut === 'Impayé') {
+          return false;
+        }
+        if (a.notes_seance && String(a.notes_seance).includes('[DEMANDE')) return false;
+        const d = parseClinicDate(a.date_heure);
+        if (isNaN(d.getTime()) || d <= now) return false;
+        const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+        const diffDays = Math.round((dayStart.getTime() - todayStart.getTime()) / (1000 * 60 * 60 * 24));
+        return diffDays >= 0 && diffDays <= 1;
+      })
+      .map((a: any) => {
+        const pat = patientsMap.get(a.patient_id);
+        if (!pat) return null;
+        const d = parseClinicDate(a.date_heure);
+        const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+        const diffDays = Math.round((dayStart.getTime() - todayStart.getTime()) / (1000 * 60 * 60 * 24));
+        return {
+          appointmentId: a.id,
+          patientId: pat.id,
+          nom: pat.nom,
+          prenom: pat.prenom,
+          telephone: pat.telephone,
+          date_heure: a.date_heure,
+          motif: a.notes_seance || 'Séance de suivi',
+          isToday: diffDays === 0,
+          timeLabel: d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
+          dateLabel: d.toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' }),
+        };
+      })
+      .filter(Boolean)
+      .sort((a: any, b: any) => parseClinicDate(a.date_heure).getTime() - parseClinicDate(b.date_heure).getTime()) as any[];
+
+    // 2. Patients actifs à encourager pour le score EVA (pas d'évaluation récente sur 3 jours ou avant un RDV imminent)
+    const threeDaysAgo = new Date(todayStart);
+    threeDaysAgo.setDate(threeDaysAgo.getDate() - 3);
+    const fourteenDaysAgo = new Date(todayStart);
+    fourteenDaysAgo.setDate(fourteenDaysAgo.getDate() - 14);
+    const sevenDaysAhead = new Date(todayStart);
+    sevenDaysAhead.setDate(sevenDaysAhead.getDate() + 7);
+
+    const evaEncouragementTargets = (rawData.patients || [])
+      .map((pat: any) => {
+        const pAppts = (rawData.appointments || []).filter(
+          (a: any) => a.patient_id === pat.id && a.statut !== 'Annulé'
+        );
+        const hasImminentOrRecentCare = pAppts.some((a: any) => {
+          const d = parseClinicDate(a.date_heure);
+          return d >= fourteenDaysAgo && d <= sevenDaysAhead;
+        });
+        if (!hasImminentOrRecentCare) return null;
+
+        const logs = parsePainLogsFromPatient(pat, pat.id);
+        const latestLog = logs[0] || null;
+        const latestDayKey = latestLog ? extractPainDayKey(latestLog.date) : '';
+        const latestDateObj = latestDayKey ? parseClinicDate(latestDayKey) : null;
+        const hasRecentEva = Boolean(latestDateObj && latestDateObj >= threeDaysAgo);
+
+        if (hasRecentEva) return null;
+
+        const nextAppt = pAppts
+          .filter((a: any) => a.statut !== 'En attente' && parseClinicDate(a.date_heure) > now)
+          .sort((a: any, b: any) => parseClinicDate(a.date_heure).getTime() - parseClinicDate(b.date_heure).getTime())[0];
+
+        return {
+          patientId: pat.id,
+          nom: pat.nom,
+          prenom: pat.prenom,
+          telephone: pat.telephone,
+          pathologie: pat.pathologie,
+          lastEvaDate: latestDayKey,
+          lastEvaScore: latestLog?.score ?? null,
+          nextApptDate: nextAppt?.date_heure || null,
+        };
+      })
+      .filter(Boolean)
+      .sort((a: any, b: any) => {
+        if (a.nextApptDate && !b.nextApptDate) return -1;
+        if (!a.nextApptDate && b.nextApptDate) return 1;
+        if (a.nextApptDate && b.nextApptDate) {
+          return parseClinicDate(a.nextApptDate).getTime() - parseClinicDate(b.nextApptDate).getTime();
+        }
+        return 0;
+      }) as any[];
+
+    return {
+      upcomingRdvReminders,
+      evaEncouragementTargets,
+    };
+  }, [rawData.appointments, rawData.patients]);
 
   const quickSessionStats = useMemo(() => {
     const clinicNow = getMoroccoNow();
@@ -1594,6 +1706,294 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
                 </div>
               )}
             </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* 5.5. Rappels Patients : Prochains RDV & Encouragement Score EVA */}
+      <div className="mt-4">
+        <Card className="border-0 shadow-sm border-t-4 border-t-blue-500">
+          <CardHeader className="pb-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <CardTitle className="text-base font-semibold flex items-center gap-2 text-slate-800">
+                  <Bell className="h-5 w-5 text-blue-600" />
+                  Notifications &amp; Rappels Patients (RDV &amp; Score EVA)
+                </CardTitle>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Envoyez en un clic un rappel sur le Portail Patient ou via WhatsApp.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex bg-slate-100 p-1 rounded-xl text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setReminderTab('rdv')}
+                    className={`px-3 py-1.5 rounded-lg font-bold transition-all flex items-center gap-1.5 ${
+                      reminderTab === 'rdv'
+                        ? 'bg-white text-blue-700 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    <Calendar className="h-3.5 w-3.5" />
+                    Prochains RDV ({patientReminderData.upcomingRdvReminders.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReminderTab('eva')}
+                    className={`px-3 py-1.5 rounded-lg font-bold transition-all flex items-center gap-1.5 ${
+                      reminderTab === 'eva'
+                        ? 'bg-white text-rose-700 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    <HeartPulse className="h-3.5 w-3.5" />
+                    Score EVA ({patientReminderData.evaEncouragementTargets.length})
+                  </button>
+                </div>
+
+                {reminderTab === 'rdv' && patientReminderData.upcomingRdvReminders.length > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={batchSendingType === 'rdv'}
+                    onClick={async () => {
+                      setBatchSendingType('rdv');
+                      let okCount = 0;
+                      const updates: Record<string, boolean> = {};
+                      for (const item of patientReminderData.upcomingRdvReminders) {
+                        const key = `rdv_${item.appointmentId}`;
+                        if (sentReminderIds[key]) continue;
+                        const res = await sendPatientNotification({
+                          patientId: item.patientId,
+                          patientTelephone: item.telephone,
+                          type: 'rdv_reminder',
+                          title: `Rappel RDV : ${item.isToday ? "Aujourd'hui" : 'Demain'} à ${item.timeLabel}`,
+                          message: `Votre prochaine séance au Centre ReForme est confirmée pour ${item.isToday ? "aujourd'hui" : 'demain'} (${item.dateLabel}) à ${item.timeLabel}. Pensez à remplir votre score EVA avant la séance !`,
+                          createdBy: 'Secrétariat ReForme',
+                          appointmentId: item.appointmentId,
+                          appointmentDate: item.date_heure,
+                        });
+                        if (res.success) {
+                          okCount++;
+                          updates[key] = true;
+                        }
+                      }
+                      setSentReminderIds((prev) => ({ ...prev, ...updates }));
+                      setBatchSendingType(null);
+                      showDashboardNotice(
+                        okCount > 0
+                          ? `${okCount} rappel(s) de rendez-vous envoyé(s) sur les portails patients.`
+                          : 'Tous les rappels de RDV avaient déjà été envoyés.'
+                      );
+                    }}
+                    className="h-8 px-3 text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white gap-1.5"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    {batchSendingType === 'rdv' ? 'Envoi...' : 'Notifier tous (Portail)'}
+                  </Button>
+                )}
+
+                {reminderTab === 'eva' && patientReminderData.evaEncouragementTargets.length > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={batchSendingType === 'eva'}
+                    onClick={async () => {
+                      setBatchSendingType('eva');
+                      let okCount = 0;
+                      const updates: Record<string, boolean> = {};
+                      for (const item of patientReminderData.evaEncouragementTargets.slice(0, 12)) {
+                        const key = `eva_${item.patientId}`;
+                        if (sentReminderIds[key]) continue;
+                        const res = await sendPatientNotification({
+                          patientId: item.patientId,
+                          patientTelephone: item.telephone,
+                          type: 'eva_encouragement',
+                          title: 'Évaluez votre douleur du jour (Échelle EVA)',
+                          message: `Bonjour ${item.prenom}, pensez à noter votre score de douleur (1 à 10) sur votre Espace Patient afin d'aider votre kinésithérapeute à suivre votre progression.`,
+                          createdBy: 'Cabinet ReForme',
+                        });
+                        if (res.success) {
+                          okCount++;
+                          updates[key] = true;
+                        }
+                      }
+                      setSentReminderIds((prev) => ({ ...prev, ...updates }));
+                      setBatchSendingType(null);
+                      showDashboardNotice(
+                        okCount > 0
+                          ? `${okCount} encouragement(s) EVA envoyé(s) sur les portails patients.`
+                          : 'Tous les patients affichés ont déjà été encouragés.'
+                      );
+                    }}
+                    className="h-8 px-3 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white gap-1.5"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    {batchSendingType === 'eva' ? 'Envoi...' : 'Encourager tous (Portail)'}
+                  </Button>
+                )}
+              </div>
+            </div>
+          </CardHeader>
+          <CardContent>
+            {reminderTab === 'rdv' ? (
+              patientReminderData.upcomingRdvReminders.length > 0 ? (
+                <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden">
+                  {patientReminderData.upcomingRdvReminders.slice(0, 8).map((item: any) => {
+                    const sentKey = `rdv_${item.appointmentId}`;
+                    const isSent = Boolean(sentReminderIds[sentKey]);
+                    const waUrl = buildRdvWhatsAppUrl(item, item.date_heure, item.motif);
+                    return (
+                      <div key={item.appointmentId} className="p-3 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50/70">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase shrink-0 ${
+                              item.isToday
+                                ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                : 'bg-blue-100 text-blue-800 border border-blue-200'
+                            }`}
+                          >
+                            {item.isToday ? "Aujourd'hui" : 'Demain'} {item.timeLabel}
+                          </span>
+                          <div className="min-w-0">
+                            <PatientNameLink
+                              patientId={item.patientId}
+                              name={`${item.prenom} ${item.nom}`}
+                              fromRoute="dashboard"
+                              className="text-sm font-bold text-slate-900"
+                            />
+                            <p className="text-[11px] text-slate-500 truncate">{item.motif}</p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={isSent}
+                            onClick={async () => {
+                              const res = await sendPatientNotification({
+                                patientId: item.patientId,
+                                patientTelephone: item.telephone,
+                                type: 'rdv_reminder',
+                                title: `Rappel RDV : ${item.isToday ? "Aujourd'hui" : 'Demain'} à ${item.timeLabel}`,
+                                message: `Votre prochaine séance au Centre ReForme est confirmée pour ${item.isToday ? "aujourd'hui" : 'demain'} (${item.dateLabel}) à ${item.timeLabel}. Pensez à remplir votre score EVA avant la séance !`,
+                                createdBy: 'Secrétariat ReForme',
+                                appointmentId: item.appointmentId,
+                                appointmentDate: item.date_heure,
+                              });
+                              if (res.success) {
+                                setSentReminderIds((prev) => ({ ...prev, [sentKey]: true }));
+                              }
+                            }}
+                            className={`h-7 px-2.5 text-xs font-bold gap-1 ${
+                              isSent
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'text-blue-700 border-blue-200 hover:bg-blue-50'
+                            }`}
+                          >
+                            {isSent ? <Check className="h-3 w-3" /> : <Send className="h-3 w-3" />}
+                            {isSent ? 'Notifié' : 'Portail'}
+                          </Button>
+                          {waUrl && (
+                            <a
+                              href={waUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors"
+                            >
+                              <MessageCircle className="h-3 w-3" />
+                              WhatsApp
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="py-6 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                  Aucun rendez-vous programmé aujourd'hui ou demain.
+                </div>
+              )
+            ) : patientReminderData.evaEncouragementTargets.length > 0 ? (
+              <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden">
+                {patientReminderData.evaEncouragementTargets.slice(0, 8).map((item: any) => {
+                  const sentKey = `eva_${item.patientId}`;
+                  const isSent = Boolean(sentReminderIds[sentKey]);
+                  const waUrl = buildEvaWhatsAppUrl(item);
+                  return (
+                    <div key={item.patientId} className="p-3 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50/70">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <PatientNameLink
+                            patientId={item.patientId}
+                            name={`${item.prenom} ${item.nom}`}
+                            fromRoute="dashboard"
+                            className="text-sm font-bold text-slate-900"
+                          />
+                          {item.nextApptDate && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+                              Prochain RDV : {parseClinicDate(item.nextApptDate).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-0.5">
+                          {item.lastEvaDate
+                            ? `Dernier score EVA (${item.lastEvaScore}/10) le ${new Date(item.lastEvaDate).toLocaleDateString('fr-FR')}`
+                            : 'Aucune évaluation EVA enregistrée récemment'}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={isSent}
+                          onClick={async () => {
+                            const res = await sendPatientNotification({
+                              patientId: item.patientId,
+                              patientTelephone: item.telephone,
+                              type: 'eva_encouragement',
+                              title: 'Évaluez votre douleur du jour (Échelle EVA)',
+                              message: `Bonjour ${item.prenom}, pensez à noter votre score de douleur (1 à 10) sur votre Espace Patient afin d'aider votre kinésithérapeute à suivre votre progression.`,
+                              createdBy: 'Cabinet ReForme',
+                            });
+                            if (res.success) {
+                              setSentReminderIds((prev) => ({ ...prev, [sentKey]: true }));
+                            }
+                          }}
+                          className={`h-7 px-2.5 text-xs font-bold gap-1 ${
+                            isSent
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'text-rose-700 border-rose-200 hover:bg-rose-50'
+                          }`}
+                        >
+                          {isSent ? <Check className="h-3 w-3" /> : <HeartPulse className="h-3 w-3" />}
+                          {isSent ? 'Encouragé' : 'Portail'}
+                        </Button>
+                        {waUrl && (
+                          <a
+                            href={waUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors"
+                          >
+                            <MessageCircle className="h-3 w-3" />
+                            WhatsApp
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="py-6 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                Tous vos patients en suivi actif ont renseigné un score EVA récent !
+              </div>
+            )}
           </CardContent>
         </Card>
       </div>
