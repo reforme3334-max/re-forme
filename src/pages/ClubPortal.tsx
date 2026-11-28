@@ -1313,42 +1313,37 @@ export function ClubPortal() {
       )}
 
       {/* Main Header */}
-      <header className="bg-white border-b border-slate-200 sticky top-0 z-20">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="flex items-center gap-3.5 min-w-0">
-            <div className="h-12 w-12 rounded-xl bg-indigo-50 border border-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
-              <Trophy className="h-6 w-6" />
+      <header className="bg-white border-b border-slate-200 pt-safe lg:sticky lg:top-0 z-20">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3.5 sm:py-4 flex flex-col md:flex-row md:items-center justify-between gap-3.5">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="h-11 w-11 rounded-xl bg-indigo-50 border border-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
+              <Trophy className="h-5 w-5" />
             </div>
             <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-600">
-                  Re Forme Center • Portail Équipe Conventionnée
-                </span>
-                {activeClub?.sport && (
-                  <span className="text-[11px] font-semibold bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md">
-                    {activeClub.sport}
-                  </span>
-                )}
+              <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-600 truncate">
+                Re Forme Center · Portail Club{activeClub?.sport ? ` · ${activeClub.sport}` : ''}
+              </p>
+              <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 mt-0.5">
+                <h1 className="text-lg sm:text-2xl font-bold text-slate-900 tracking-tight truncate">
+                  {activeClub?.name || 'Espace Administration Club'}
+                </h1>
                 {activeClub?.tarifConvention && (
-                  <span className="text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded-md tabular-nums">
-                    Tarif conventionné : {formatMoney(activeClub.tarifConvention)} DH / séance
+                  <span className="text-xs font-semibold text-indigo-700 tabular-nums">
+                    {formatMoney(activeClub.tarifConvention)} DH / séance
                   </span>
                 )}
               </div>
-              <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight truncate mt-0.5">
-                {activeClub?.name || 'Espace Administration Club'}
-              </h1>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
             <Button
               type="button"
               variant="outline"
               size="sm"
               disabled={refreshing}
               onClick={() => loadClubPortalData(true)}
-              className="gap-1.5 text-xs border-slate-200 text-slate-700"
+              className="min-h-[44px] sm:min-h-[36px] gap-1.5 text-xs border-slate-200 text-slate-700 rounded-xl"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
               Actualiser
@@ -1360,10 +1355,10 @@ export function ClubPortal() {
                 variant="outline"
                 size="sm"
                 onClick={handleExportClubExcel}
-                className="gap-1.5 text-xs border-emerald-200 text-emerald-700 hover:bg-emerald-50"
+                className="min-h-[44px] sm:min-h-[36px] gap-1.5 text-xs border-emerald-200 text-emerald-700 hover:bg-emerald-50 rounded-xl"
               >
                 <FileSpreadsheet className="h-3.5 w-3.5" />
-                Exporter Relevé Excel
+                Export Excel
               </Button>
             )}
 
@@ -1377,7 +1372,7 @@ export function ClubPortal() {
                     setPasswordNotice(null);
                     setIsPasswordModalOpen(true);
                   }}
-                  className="gap-1.5 text-xs border-slate-200 text-slate-700"
+                  className="min-h-[44px] sm:min-h-[36px] gap-1.5 text-xs border-slate-200 text-slate-700 rounded-xl"
                 >
                   <Key className="h-3.5 w-3.5" />
                   Mot de passe
@@ -1387,7 +1382,7 @@ export function ClubPortal() {
                   variant="outline"
                   size="sm"
                   onClick={() => handleSignOut()}
-                  className="gap-1.5 text-xs border-rose-200 text-rose-600 hover:bg-rose-50"
+                  className="min-h-[44px] sm:min-h-[36px] gap-1.5 text-xs border-rose-200 text-rose-600 hover:bg-rose-50 rounded-xl"
                 >
                   <LogOut className="h-3.5 w-3.5" />
                   Déconnexion

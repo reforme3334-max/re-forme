@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase, supabaseUrl, supabaseAnonKey, clearStoredAuthSession } from '../lib/supabaseClient';
-import { LogOut, AlertCircle, Calendar, Clock, CheckCircle, CreditCard, Activity, User, Key, FileText, Settings, Phone, MessageCircle, Plus, Download, Camera, Upload, Trash2, Image as ImageIcon, Play, HeartPulse, ExternalLink, CheckCircle2, ChevronRight, Trophy, ShieldCheck, Bell, BellRing, Sparkles, CalendarPlus, X, Check } from 'lucide-react';
+import { LogOut, AlertCircle, Calendar, Clock, CheckCircle, CreditCard, Activity, User, Key, FileText, Settings, Phone, MessageCircle, Plus, Download, Camera, Upload, Trash2, Image as ImageIcon, Play, HeartPulse, ExternalLink, CheckCircle2, ChevronRight, Trophy, ShieldCheck, Bell, BellRing, Sparkles, CalendarPlus, X, Check, Home } from 'lucide-react';
 import { Card, CardContent } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { ReviewSection } from '../components/reviews/ReviewSection';
@@ -890,7 +890,7 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-20 font-sans">
+    <div className="min-h-screen bg-slate-50 pb-24 lg:pb-12 font-sans">
       {isStaffPreview && (
         <div className="bg-slate-900 text-white px-4 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
           <span className="font-medium truncate">
@@ -901,7 +901,7 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
             <button
               type="button"
               onClick={handleLogout}
-              className="bg-mint-600 hover:bg-mint-700 text-white font-bold px-3 py-1 rounded-lg whitespace-nowrap transition-colors"
+              className="min-h-[36px] bg-mint-600 hover:bg-mint-700 text-white font-bold px-3 py-1 rounded-lg whitespace-nowrap transition-colors"
             >
               Tester la connexion patient
             </button>
@@ -910,62 +910,120 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
               onClick={() => {
                 window.location.hash = 'patient-detail';
               }}
-              className="bg-white/10 hover:bg-white/20 text-white font-bold px-3 py-1 rounded-lg whitespace-nowrap transition-colors"
+              className="min-h-[36px] bg-white/10 hover:bg-white/20 text-white font-bold px-3 py-1 rounded-lg whitespace-nowrap transition-colors"
             >
               ← Retour à la fiche patient
             </button>
           </div>
         </div>
       )}
-      {/* Header */}
-      <div className="bg-white px-5 pt-4 pb-2 shadow-sm sticky top-0 z-20 flex flex-col border-b border-slate-100">
-        <div className="flex justify-between items-center mb-4">
-          <div>
-            <h1 className="text-lg font-bold text-slate-900 tracking-tight">
-              <span className="text-mint-500">Re</span>Forme Center
-            </h1>
-            <p className="text-sm text-slate-500 font-medium mt-0.5">Bonjour, {patient.prenom}</p>
+
+      {/* Top App Bar (non-sticky on mobile so total sticky height <= 15%, sticky on desktop) */}
+      <header className="bg-white/95 backdrop-blur-md border-b border-slate-200/80 pt-safe lg:sticky lg:top-0 lg:z-30">
+        <div className="max-w-lg lg:max-w-5xl mx-auto px-4 h-16 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="h-9 w-9 rounded-xl bg-slate-50 border border-slate-200/80 flex items-center justify-center shrink-0 overflow-hidden p-1">
+              <img
+                src="/pwa-192x192.png"
+                alt="ReForme"
+                className="h-full w-full object-contain"
+              />
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm sm:text-base font-bold text-slate-900 tracking-tight truncate">
+                Bonjour, {patient.prenom}
+              </p>
+              <p className="text-[11px] text-slate-500 font-medium truncate">
+                Espace Patient{clubName ? ` · ${clubName}` : ''}
+              </p>
+            </div>
           </div>
-          <div className="flex items-center gap-1.5" ref={notifDropdownRef}>
+
+          {/* Desktop Navigation Tabs */}
+          <nav className="hidden lg:flex items-center gap-1 bg-slate-100 p-1 rounded-xl" aria-label="Navigation principale">
+            <button
+              type="button"
+              onClick={() => setActiveTab('accueil')}
+              className={`min-h-[38px] px-3.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
+                activeTab === 'accueil' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Accueil
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('exercices')}
+              className={`min-h-[38px] px-3.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
+                activeTab === 'exercices' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Exercices
+              {exercises.length > 0 && (
+                <span className="text-[11px] font-bold text-rose-600 tabular-nums">({exercises.length})</span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('documents')}
+              className={`min-h-[38px] px-3.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
+                activeTab === 'documents' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Documents
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('profil')}
+              className={`min-h-[38px] px-3.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
+                activeTab === 'profil' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Mon Profil
+            </button>
+          </nav>
+
+          {/* Header Actions (>= 44px touch hitboxes) */}
+          <div className="flex items-center gap-1" ref={notifDropdownRef}>
             <PWAInstallButton variant="compact" />
-            {/* Patient Notification Bell */}
+
             <div className="relative">
               <button
                 type="button"
                 onClick={() => setIsNotifOpen((prev) => !prev)}
-                className={`relative p-2 rounded-full transition-colors ${
+                className={`relative min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl transition-colors cursor-pointer ${
                   isNotifOpen
-                    ? 'bg-amber-100 text-amber-700'
+                    ? 'bg-amber-100 text-amber-800'
                     : activeReminderCount > 0
                     ? 'bg-amber-50 text-amber-600 hover:bg-amber-100'
-                    : 'bg-slate-50 text-slate-500 hover:bg-slate-100 hover:text-slate-800'
+                    : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
                 }`}
                 title="Mes notifications & rappels"
+                aria-label="Mes notifications et rappels"
               >
-                <Bell className={`h-4 w-4 ${unreadClinicNotifs.length > 0 ? 'animate-wiggle' : ''}`} />
+                <Bell className={`h-5 w-5 ${unreadClinicNotifs.length > 0 ? 'animate-wiggle' : ''}`} />
                 {activeReminderCount > 0 && (
-                  <span className="absolute -top-1 -right-1 h-4 min-w-4 px-1 rounded-full bg-rose-500 text-white text-[10px] font-black flex items-center justify-center ring-2 ring-white">
+                  <span className="absolute top-1.5 right-1.5 h-4 min-w-4 px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center ring-2 ring-white tabular-nums">
                     {activeReminderCount}
                   </span>
                 )}
               </button>
 
               {isNotifOpen && (
-                <div className="absolute right-0 mt-2 w-[320px] sm:w-[370px] max-w-[calc(100vw-2rem)] bg-white rounded-2xl shadow-2xl border border-slate-200 z-50 overflow-hidden">
+                <div className="fixed inset-x-3 top-16 sm:absolute sm:inset-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-[370px] bg-white rounded-2xl shadow-2xl border border-slate-200 z-50 overflow-hidden">
                   <div className="p-3.5 bg-slate-900 text-white flex items-center justify-between">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2.5">
                       <BellRing className="h-4 w-4 text-amber-400" />
                       <div>
                         <h3 className="text-xs font-bold">Mes Rappels & Notifications</h3>
-                        <p className="text-[10px] text-slate-400">Suivi EVA & prochains rendez-vous</p>
+                        <p className="text-[11px] text-slate-400">Suivi EVA & prochains rendez-vous</p>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1">
                       {unreadClinicNotifs.length > 0 && (
                         <button
                           type="button"
                           onClick={() => handleMarkClinicNotifsRead(unreadClinicNotifs.map((n) => n.id))}
-                          className="text-[10px] font-bold text-mint-300 hover:text-mint-200 px-2 py-1 rounded bg-white/10"
+                          className="min-h-[36px] text-[11px] font-bold text-mint-300 hover:text-mint-200 px-2.5 rounded-lg bg-white/10"
                         >
                           Tout lire
                         </button>
@@ -973,41 +1031,40 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                       <button
                         type="button"
                         onClick={() => setIsNotifOpen(false)}
-                        className="p-1 text-slate-400 hover:text-white"
+                        className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-white rounded-lg"
+                        aria-label="Fermer"
                       >
                         <X className="h-4 w-4" />
                       </button>
                     </div>
                   </div>
 
-                  <div className="max-h-[380px] overflow-y-auto divide-y divide-slate-100 p-2 space-y-2">
-                    {/* Browser notification opt-in bar */}
+                  <div className="max-h-[65vh] overflow-y-auto divide-y divide-slate-100 p-2.5 space-y-2">
                     {browserNotifPermission === 'default' && (
-                      <div className="p-2.5 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-between gap-2">
-                        <div className="text-[11px] text-indigo-900 leading-snug">
-                          <p className="font-bold">Activer les alertes sur cet appareil</p>
-                          <p className="text-[10px] text-indigo-700">Recevez un rappel automatique avant vos RDV.</p>
+                      <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-between gap-2">
+                        <div className="text-xs text-indigo-950 leading-snug">
+                          <p className="font-bold">Activer les alertes push</p>
+                          <p className="text-[11px] text-indigo-700 mt-0.5">Recevez vos rappels RDV et EVA.</p>
                         </div>
                         <button
                           type="button"
                           onClick={handleEnableBrowserNotifications}
-                          className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold shrink-0"
+                          className="min-h-[40px] px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shrink-0"
                         >
                           Activer
                         </button>
                       </div>
                     )}
 
-                    {/* Auto EVA encouragement item */}
                     {!hasLoggedEvaToday ? (
-                      <div className="p-3 rounded-xl bg-rose-50/70 border border-rose-200 space-y-2">
+                      <div className="p-3 rounded-xl bg-rose-50/70 border border-rose-200 space-y-2.5">
                         <div className="flex items-start gap-2.5">
-                          <div className="h-7 w-7 rounded-lg bg-rose-500 text-white flex items-center justify-center shrink-0">
+                          <div className="h-8 w-8 rounded-lg bg-rose-500 text-white flex items-center justify-center shrink-0">
                             <HeartPulse className="h-4 w-4" />
                           </div>
                           <div className="flex-1">
                             <p className="text-xs font-bold text-rose-950">Notez votre douleur (Échelle EVA)</p>
-                            <p className="text-[11px] text-rose-800 mt-0.5 leading-relaxed">
+                            <p className="text-xs text-rose-800 mt-0.5 leading-relaxed">
                               {nextApptMeta && nextApptMeta.diffDays <= 1
                                 ? "Votre séance approche : renseignez votre score EVA avant votre rendez-vous."
                                 : "Prenez 10 secondes pour évaluer votre douleur aujourd'hui (1 à 10)."}
@@ -1017,33 +1074,29 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                         <button
                           type="button"
                           onClick={scrollToEvaSection}
-                          className="w-full py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors"
+                          className="w-full min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors"
                         >
                           Remplir mon score EVA →
                         </button>
                       </div>
                     ) : (
-                      <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200 flex items-center gap-2 text-xs text-emerald-800">
+                      <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 flex items-center gap-2.5 text-xs text-emerald-800 font-medium">
                         <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
-                        <span>Score EVA du jour enregistré ({todayPainLog?.score}/10). Bravo !</span>
+                        <span>Score EVA du jour enregistré ({todayPainLog?.score}/10).</span>
                       </div>
                     )}
 
-                    {/* Auto Next Appointment Reminder */}
                     {nextAppointment && nextApptMeta && (
-                      <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200 space-y-2">
+                      <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200 space-y-2.5">
                         <div className="flex items-start gap-2.5">
-                          <div className="h-7 w-7 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0">
+                          <div className="h-8 w-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0">
                             <Calendar className="h-4 w-4" />
                           </div>
                           <div className="flex-1">
-                            <div className="flex items-center justify-between gap-1">
-                              <p className="text-xs font-bold text-blue-950">Prochain rendez-vous</p>
-                              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-blue-600 text-white">
-                                {nextApptMeta.badgeLabel}
-                              </span>
-                            </div>
-                            <p className="text-[11px] text-blue-900 font-semibold mt-0.5 capitalize">
+                            <p className="text-xs font-bold text-blue-950">
+                              Prochain RDV · {nextApptMeta.badgeLabel}
+                            </p>
+                            <p className="text-xs text-blue-900 font-semibold mt-0.5 capitalize tabular-nums">
                               {nextApptMeta.fullDateLabel} à {nextApptMeta.timeLabel}
                             </p>
                           </div>
@@ -1051,18 +1104,17 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                         <button
                           type="button"
                           onClick={() => downloadRdvCalendarIcs(nextAppointment, `${patient.prenom} ${patient.nom}`)}
-                          className="w-full py-1.5 rounded-lg bg-white hover:bg-blue-50 border border-blue-200 text-blue-700 text-[11px] font-bold flex items-center justify-center gap-1.5"
+                          className="w-full min-h-[44px] rounded-xl bg-white hover:bg-blue-50 border border-blue-200 text-blue-700 text-xs font-bold flex items-center justify-center gap-1.5"
                         >
-                          <CalendarPlus className="h-3.5 w-3.5" />
+                          <CalendarPlus className="h-4 w-4" />
                           Ajouter à mon calendrier (.ics)
                         </button>
                       </div>
                     )}
 
-                    {/* Clinic-sent custom notifications */}
                     {clinicNotifications.length > 0 && (
-                      <div className="space-y-1.5 pt-1">
-                        <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider px-1">
+                      <div className="space-y-2 pt-1">
+                        <p className="text-[11px] font-bold text-slate-400 uppercase tracking-wider px-1">
                           Messages du cabinet ({clinicNotifications.length})
                         </p>
                         {clinicNotifications.slice(0, 8).map((notif) => {
@@ -1070,23 +1122,22 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                           return (
                             <div
                               key={notif.id}
-                              className={`p-2.5 rounded-xl border text-xs space-y-1.5 ${
+                              className={`p-3 rounded-xl border text-xs space-y-1.5 ${
                                 isUnread
                                   ? 'bg-amber-50/80 border-amber-200'
                                   : 'bg-slate-50/70 border-slate-100 opacity-80'
                               }`}
                             >
                               <div className="flex items-start justify-between gap-2">
-                                <span className="font-bold text-slate-900 flex items-center gap-1.5">
-                                  {isUnread && <span className="h-2 w-2 rounded-full bg-amber-500 shrink-0" />}
+                                <span className="font-bold text-slate-900">
                                   {notif.title}
                                 </span>
-                                <span className="text-[10px] text-slate-400 shrink-0">
+                                <span className="text-[11px] text-slate-400 shrink-0 tabular-nums">
                                   {new Date(notif.createdAt).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}
                                 </span>
                               </div>
-                              <p className="text-[11px] text-slate-700 leading-relaxed">{notif.message}</p>
-                              <div className="flex items-center justify-between pt-0.5">
+                              <p className="text-xs text-slate-700 leading-relaxed">{notif.message}</p>
+                              <div className="flex items-center justify-between pt-1">
                                 {notif.type === 'eva_encouragement' && !hasLoggedEvaToday ? (
                                   <button
                                     type="button"
@@ -1094,7 +1145,7 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                                       handleMarkClinicNotifsRead([notif.id]);
                                       scrollToEvaSection();
                                     }}
-                                    className="text-[11px] font-bold text-rose-600 hover:underline"
+                                    className="min-h-[36px] text-xs font-bold text-rose-600 hover:underline"
                                   >
                                     Noter mon score EVA →
                                   </button>
@@ -1103,9 +1154,9 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                                   <button
                                     type="button"
                                     onClick={() => handleMarkClinicNotifsRead([notif.id])}
-                                    className="text-[10px] font-semibold text-slate-500 hover:text-slate-800 flex items-center gap-1"
+                                    className="min-h-[36px] px-2 text-xs font-semibold text-slate-600 hover:text-slate-900 flex items-center gap-1"
                                   >
-                                    <Check className="h-3 w-3" /> Lu
+                                    <Check className="h-3.5 w-3.5" /> Marquer lu
                                   </button>
                                 )}
                               </div>
@@ -1119,186 +1170,182 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
               )}
             </div>
 
-            <button 
-              onClick={() => setIsPasswordModalOpen(true)} 
-              className="p-2 text-slate-400 hover:text-mint-600 bg-slate-50 hover:bg-mint-50 rounded-full transition-colors"
+            <button
+              type="button"
+              onClick={() => setIsPasswordModalOpen(true)}
+              className="hidden sm:flex min-h-[44px] min-w-[44px] items-center justify-center text-slate-500 hover:text-mint-700 hover:bg-mint-50 rounded-xl transition-colors cursor-pointer"
               title="Changer le mot de passe"
+              aria-label="Changer le mot de passe"
             >
               <Key className="h-4 w-4" />
             </button>
-            <button 
-              onClick={handleLogout} 
-              className="p-2 text-slate-400 hover:text-red-600 bg-slate-50 hover:bg-red-50 rounded-full transition-colors"
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-500 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition-colors cursor-pointer"
               title="Se déconnecter"
+              aria-label="Se déconnecter"
             >
-              <LogOut className="h-4 w-4" />
+              <LogOut className="h-5 w-5" />
             </button>
           </div>
         </div>
+      </header>
 
-        {/* Tabs */}
-        <div className="flex space-x-3 overflow-x-auto no-scrollbar text-sm font-medium border-t border-slate-100 pt-2 px-1">
-          <button 
-            onClick={() => setActiveTab('accueil')}
-            className={`pb-2 whitespace-nowrap flex items-center gap-1.5 ${activeTab === 'accueil' ? 'border-b-2 border-mint-500 text-mint-700 font-bold' : 'text-slate-500 hover:text-slate-800'}`}
-          >
-            Accueil
-          </button>
-          <button 
-            onClick={() => setActiveTab('exercices')}
-            className={`pb-2 whitespace-nowrap flex items-center gap-1.5 ${activeTab === 'exercices' ? 'border-b-2 border-red-500 text-red-600 font-bold' : 'text-slate-500 hover:text-slate-800'}`}
-          >
-            <Play className="h-3.5 w-3.5 text-red-500 fill-current" />
-            Vidéos & Exercices
-            {exercises.length > 0 && (
-              <span className="ml-0.5 px-1.5 py-0.2 text-[10px] font-bold rounded-full bg-red-100 text-red-700">
-                {exercises.length}
-              </span>
-            )}
-          </button>
-          <button 
-            onClick={() => setActiveTab('documents')}
-            className={`pb-2 whitespace-nowrap flex items-center gap-1.5 ${activeTab === 'documents' ? 'border-b-2 border-mint-500 text-mint-700 font-bold' : 'text-slate-500 hover:text-slate-800'}`}
-          >
-            Documents
-          </button>
-          <button 
-            onClick={() => setActiveTab('profil')}
-            className={`pb-2 whitespace-nowrap flex items-center gap-1.5 ${activeTab === 'profil' ? 'border-b-2 border-mint-500 text-mint-700 font-bold' : 'text-slate-500 hover:text-slate-800'}`}
-          >
-            Mon Profil
-          </button>
-        </div>
-      </div>
-
-      <div className="max-w-md mx-auto p-4 space-y-6 mt-2">
-        
+      {/* Main Content Container */}
+      <main className="max-w-lg lg:max-w-5xl mx-auto px-4 pt-4 space-y-5">
         {activeTab === 'accueil' && (
-          <>
-            {/* Section Exercices Recommandés placée tout en haut de l'Accueil pour visibilité immédiate */}
-            {exercises.length > 0 && (
-              <section className="bg-gradient-to-br from-slate-900 via-slate-800 to-slate-900 text-white rounded-2xl p-5 shadow-md space-y-3.5 border border-red-500/30">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2.5">
-                    <div className="h-9 w-9 bg-red-600 rounded-xl flex items-center justify-center text-white shadow-sm flex-shrink-0">
-                      <Play className="h-5 w-5 fill-current" />
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            {/* Primary Column (Next Appointment, Quick Action, Alerts, EVA Tracker) */}
+            <div className="lg:col-span-7 space-y-4">
+              {/* Next Appointment Hero Card */}
+              {nextAppointment && nextApptMeta ? (
+                <section
+                  className={`rounded-2xl p-5 shadow-sm border transition-all ${
+                    nextApptMeta.urgency === 'today'
+                      ? 'bg-emerald-950 text-white border-emerald-900'
+                      : nextApptMeta.urgency === 'tomorrow'
+                      ? 'bg-slate-900 text-white border-slate-800'
+                      : 'bg-white text-slate-900 border-slate-200/80'
+                  }`}
+                >
+                  <div className="flex items-start gap-3.5">
+                    <div
+                      className={`h-11 w-11 rounded-xl flex items-center justify-center shrink-0 ${
+                        nextApptMeta.urgency === 'today' || nextApptMeta.urgency === 'tomorrow'
+                          ? 'bg-white/15 text-emerald-300'
+                          : 'bg-emerald-50 text-emerald-700'
+                      }`}
+                    >
+                      <Calendar className="h-5 w-5" />
                     </div>
-                    <div>
-                      <h3 className="font-bold text-sm text-white flex items-center gap-2">
-                        Programme d'exercices vidéo
-                        <span className="px-1.5 py-0.5 text-[10px] bg-red-500/20 text-red-300 font-bold rounded border border-red-500/30">
-                          {exercises.length} vidéo{exercises.length > 1 ? 's' : ''}
-                        </span>
-                      </h3>
-                      <p className="text-xs text-slate-300">Prescrit par votre kinésithérapeute</p>
+                    <div className="min-w-0 flex-1">
+                      <p
+                        className={`text-[11px] font-bold uppercase tracking-wider ${
+                          nextApptMeta.urgency === 'today' || nextApptMeta.urgency === 'tomorrow'
+                            ? 'text-emerald-300'
+                            : 'text-emerald-700'
+                        }`}
+                      >
+                        Prochaine séance · {nextApptMeta.badgeLabel}
+                      </p>
+                      <h2 className="text-lg font-extrabold mt-1 capitalize tabular-nums leading-snug">
+                        {nextApptMeta.fullDateLabel} à {nextApptMeta.timeLabel}
+                      </h2>
+                      <p
+                        className={`text-xs mt-1 ${
+                          nextApptMeta.urgency === 'today' || nextApptMeta.urgency === 'tomorrow'
+                            ? 'text-slate-300'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        {nextAppointment.notes_seance?.replace(/\[DEMANDE.*?\]/g, '') || 'Séance de kinésithérapie'}
+                      </p>
                     </div>
                   </div>
-                  <button 
-                    onClick={() => setActiveTab('exercices')}
-                    className="text-xs font-semibold text-mint-400 hover:text-mint-300 underline underline-offset-2 flex items-center gap-0.5"
+
+                  <div
+                    className={`mt-4 pt-3.5 border-t grid grid-cols-2 gap-2.5 ${
+                      nextApptMeta.urgency === 'today' || nextApptMeta.urgency === 'tomorrow'
+                        ? 'border-white/15'
+                        : 'border-slate-100'
+                    }`}
                   >
-                    Voir tout ({exercises.length})
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => downloadRdvCalendarIcs(nextAppointment, `${patient.prenom} ${patient.nom}`)}
+                      className={`min-h-[44px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                        nextApptMeta.urgency === 'today' || nextApptMeta.urgency === 'tomorrow'
+                          ? 'bg-white text-slate-900 hover:bg-slate-100'
+                          : 'bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200/80'
+                      }`}
+                    >
+                      <CalendarPlus className="h-4 w-4 shrink-0" />
+                      <span>Ajouter agenda</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedApptToReschedule(nextAppointment);
+                        setNewRescheduleDate('');
+                        setNewRescheduleTime('');
+                        setRescheduleMotif('');
+                        setRescheduleModalOpen(true);
+                      }}
+                      className={`min-h-[44px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                        nextApptMeta.urgency === 'today' || nextApptMeta.urgency === 'tomorrow'
+                          ? 'bg-white/10 text-white hover:bg-white/20 border border-white/15'
+                          : 'bg-slate-50 text-slate-700 hover:bg-slate-100 border border-slate-200'
+                      }`}
+                    >
+                      <Clock className="h-4 w-4 shrink-0" />
+                      <span>Reporter</span>
+                    </button>
+                  </div>
+                </section>
+              ) : pendingRequests.length === 0 ? (
+                <div className="bg-white border border-slate-200/80 rounded-2xl p-5 flex items-center gap-3.5 shadow-xs">
+                  <div className="h-11 w-11 bg-slate-100 rounded-xl flex items-center justify-center shrink-0">
+                    <Calendar className="h-5 w-5 text-slate-500" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-slate-900">Aucune séance programmée</p>
+                    <p className="text-xs text-slate-500 mt-0.5">Planifiez votre prochain rendez-vous ci-dessous.</p>
+                  </div>
                 </div>
+              ) : null}
 
-                {/* Liste complète des exercices prescrits directement accessible sur l'Accueil */}
-                <div className="space-y-3">
-                  {exercises.map((ex, idx) => (
-                    <div key={ex.id || idx} className="bg-slate-950/70 rounded-xl overflow-hidden border border-slate-700/60">
-                      <div className="aspect-video w-full bg-black relative">
-                        {ex.url.startsWith('data:video') ? (
-                          <video src={ex.url} controls className="w-full h-full object-cover" />
-                        ) : (
-                          <iframe 
-                            src={ex.url}
-                            title={ex.title}
-                            className="w-full h-full border-0"
-                            referrerPolicy="strict-origin-when-cross-origin"
-                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" 
-                            allowFullScreen
-                          />
-                        )}
-                      </div>
-                      <div className="p-3.5 space-y-2">
-                        <h4 className="font-bold text-sm text-white line-clamp-1">{ex.title}</h4>
-                        {ex.instructions && (
-                          <div className="text-xs text-amber-200 bg-amber-950/50 border border-amber-800/40 p-2 rounded-lg">
-                            <span className="font-semibold text-amber-100">Consigne :</span> {ex.instructions}
-                          </div>
-                        )}
-                        <div className="flex items-center justify-between pt-1">
-                          <span className="text-[11px] text-slate-400">
-                            Ajouté le {new Date(ex.date).toLocaleDateString('fr-FR')}
-                          </span>
-                          {ex.originalUrl && (
-                            <a 
-                              href={ex.originalUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-xs bg-red-600 hover:bg-red-700 text-white px-2.5 py-1 rounded-lg font-semibold transition-colors"
-                            >
-                              <ExternalLink className="h-3 w-3" /> Ouvrir sur YouTube
-                            </a>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {/* Quick Actions */}
-            <div className="flex gap-3">
-              <Button onClick={() => setIsApptModalOpen(true)} className="flex-1 bg-mint-600 hover:bg-mint-700 text-white shadow-sm flex items-center justify-center gap-2 font-bold py-2.5">
-                <Plus className="h-4 w-4" /> Demander un nouveau RDV
+              {/* Primary CTA */}
+              <Button
+                onClick={() => setIsApptModalOpen(true)}
+                className="w-full h-12 bg-mint-600 hover:bg-mint-700 text-white rounded-2xl shadow-sm flex items-center justify-center gap-2 font-bold text-sm active:scale-[0.99]"
+              >
+                <Plus className="h-5 w-5" /> Demander un nouveau rendez-vous
               </Button>
-            </div>
 
-            {/* Notifications & Demandes en attente */}
-            <div className="space-y-3">
               <PWAInstallButton variant="banner" />
 
-              {/* Notifications personnalisées envoyées par le cabinet */}
+              {/* Clinic Custom Notifications */}
               {unreadClinicNotifs.slice(0, 2).map((notif) => (
                 <div
                   key={notif.id}
                   className={`rounded-2xl p-4 border shadow-xs flex items-start gap-3 ${
                     notif.type === 'eva_encouragement'
-                      ? 'bg-gradient-to-r from-rose-50 to-amber-50 border-rose-200'
-                      : 'bg-gradient-to-r from-blue-50 to-indigo-50 border-blue-200'
+                      ? 'bg-rose-50/70 border-rose-200'
+                      : 'bg-blue-50/70 border-blue-200'
                   }`}
                 >
                   <div
-                    className={`h-9 w-9 rounded-xl flex items-center justify-center flex-shrink-0 text-white shadow-xs ${
+                    className={`h-10 w-10 rounded-xl flex items-center justify-center shrink-0 text-white ${
                       notif.type === 'eva_encouragement' ? 'bg-rose-500' : 'bg-blue-600'
                     }`}
                   >
                     {notif.type === 'eva_encouragement' ? (
-                      <HeartPulse className="h-4 w-4" />
+                      <HeartPulse className="h-5 w-5" />
                     ) : (
-                      <BellRing className="h-4 w-4" />
+                      <BellRing className="h-5 w-5" />
                     )}
                   </div>
                   <div className="flex-1 min-w-0">
                     <div className="flex items-start justify-between gap-2">
                       <div>
-                        <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">
-                          Message du cabinet • {notif.createdBy || 'ReForme Center'}
-                        </span>
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          Message du cabinet · {notif.createdBy || 'ReForme Center'}
+                        </p>
                         <h3 className="font-bold text-sm text-slate-900 mt-0.5">{notif.title}</h3>
                       </div>
                       <button
                         type="button"
                         onClick={() => handleMarkClinicNotifsRead([notif.id])}
-                        className="p-1 text-slate-400 hover:text-slate-700 rounded-lg"
+                        className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-lg"
                         title="Marquer comme lu"
+                        aria-label="Marquer comme lu"
                       >
                         <X className="h-4 w-4" />
                       </button>
                     </div>
                     <p className="text-xs text-slate-700 mt-1 leading-relaxed">{notif.message}</p>
-                    <div className="flex flex-wrap items-center gap-2 mt-2.5">
+                    <div className="flex flex-wrap items-center gap-2 mt-3">
                       {notif.type === 'eva_encouragement' && !hasLoggedEvaToday && (
                         <Button
                           type="button"
@@ -1307,7 +1354,7 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                             handleMarkClinicNotifsRead([notif.id]);
                             scrollToEvaSection();
                           }}
-                          className="h-7 px-3 text-xs bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-lg"
+                          className="min-h-[40px] px-3.5 text-xs bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl"
                         >
                           Remplir mon score EVA
                         </Button>
@@ -1321,16 +1368,16 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                             handleMarkClinicNotifsRead([notif.id]);
                             downloadRdvCalendarIcs(nextAppointment, `${patient.prenom} ${patient.nom}`);
                           }}
-                          className="h-7 px-3 text-xs bg-white border-blue-200 text-blue-700 hover:bg-blue-50 font-bold rounded-lg"
+                          className="min-h-[40px] px-3.5 text-xs bg-white border-blue-200 text-blue-700 hover:bg-blue-50 font-bold rounded-xl"
                         >
-                          <CalendarPlus className="h-3.5 w-3.5 mr-1" />
+                          <CalendarPlus className="h-3.5 w-3.5 mr-1.5" />
                           Ajouter à mon calendrier
                         </Button>
                       )}
                       <button
                         type="button"
                         onClick={() => handleMarkClinicNotifsRead([notif.id])}
-                        className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 px-2 py-1"
+                        className="min-h-[40px] text-xs font-semibold text-slate-600 hover:text-slate-900 px-2.5"
                       >
                         J'ai compris
                       </button>
@@ -1339,20 +1386,20 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                 </div>
               ))}
 
-              {/* Rappel d'encouragement quotidien pour le score EVA */}
+              {/* Daily EVA Encouragement */}
               {!hasLoggedEvaToday && !evaDismissedToday && (
-                <div className="bg-gradient-to-r from-rose-50 via-orange-50/70 to-amber-50 border border-rose-200/90 rounded-2xl p-4 shadow-xs">
+                <div className="bg-white border border-rose-200 rounded-2xl p-4 shadow-xs">
                   <div className="flex items-start gap-3">
-                    <div className="h-9 w-9 rounded-xl bg-rose-500 text-white flex items-center justify-center flex-shrink-0 shadow-xs">
-                      <Sparkles className="h-4 w-4" />
+                    <div className="h-10 w-10 rounded-xl bg-rose-500 text-white flex items-center justify-center shrink-0">
+                      <Sparkles className="h-5 w-5" />
                     </div>
                     <div className="flex-1 min-w-0">
                       <div className="flex items-start justify-between gap-2">
                         <div>
-                          <span className="inline-block text-[10px] font-black uppercase tracking-wider text-rose-700 bg-rose-100 px-2 py-0.5 rounded-full">
+                          <p className="text-[11px] font-bold uppercase tracking-wider text-rose-600">
                             Suivi douleur EVA du jour
-                          </span>
-                          <h3 className="font-bold text-sm text-slate-900 mt-1">
+                          </p>
+                          <h3 className="font-bold text-sm text-slate-900 mt-0.5">
                             Comment vous sentez-vous aujourd'hui ?
                           </h3>
                         </div>
@@ -1364,36 +1411,37 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                               localStorage.setItem(`reforme_eva_banner_dismissed_${todayStr}`, '1');
                             } catch {}
                           }}
-                          className="p-1 text-slate-400 hover:text-slate-700 rounded-lg"
+                          className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-lg"
                           title="Masquer pour aujourd'hui"
+                          aria-label="Masquer pour aujourd'hui"
                         >
                           <X className="h-4 w-4" />
                         </button>
                       </div>
-                      <p className="text-xs text-slate-700 mt-1 leading-relaxed">
+                      <p className="text-xs text-slate-600 mt-1 leading-relaxed">
                         {nextApptMeta && nextApptMeta.diffDays <= 1
-                          ? `Votre prochaine séance a lieu ${nextApptMeta.diffDays === 0 ? "aujourd'hui" : 'demain'} : notez votre score EVA (1 à 10) pour aider votre kiné à préparer votre soin.`
+                          ? `Votre prochaine séance a lieu ${nextApptMeta.diffDays === 0 ? "aujourd'hui" : 'demain'} : notez votre score EVA (1 à 10) pour préparer votre soin.`
                           : painLogs.length > 0
-                          ? `Vous avez déjà ${painLogs.length} évaluation${painLogs.length > 1 ? 's' : ''} enregistrée${painLogs.length > 1 ? 's' : ''}. Prenez 10 secondes pour noter votre douleur du jour !`
-                          : `Prenez 10 secondes pour noter votre niveau de douleur sur l'échelle EVA : votre score est synchronisé en direct avec votre kinésithérapeute.`}
+                          ? `${painLogs.length} évaluation${painLogs.length > 1 ? 's' : ''} déjà enregistrée${painLogs.length > 1 ? 's' : ''}. Prenez 10 secondes pour noter votre douleur du jour.`
+                          : `Notez votre niveau de douleur (1 à 10) : votre score est partagé en direct avec votre kinésithérapeute.`}
                       </p>
-                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      <div className="mt-3 flex flex-wrap items-center gap-2">
                         <Button
                           type="button"
                           size="sm"
                           onClick={scrollToEvaSection}
-                          className="h-8 px-3.5 text-xs bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl shadow-xs"
+                          className="min-h-[44px] px-4 text-xs bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl"
                         >
-                          <HeartPulse className="h-3.5 w-3.5 mr-1.5" />
-                          Remplir mon score EVA maintenant
+                          <HeartPulse className="h-4 w-4 mr-1.5" />
+                          Noter ma douleur
                         </Button>
                         {browserNotifPermission === 'default' && (
                           <button
                             type="button"
                             onClick={handleEnableBrowserNotifications}
-                            className="text-[11px] font-semibold text-indigo-700 hover:underline px-2 py-1 flex items-center gap-1"
+                            className="min-h-[44px] text-xs font-semibold text-indigo-700 hover:underline px-2.5 flex items-center gap-1.5"
                           >
-                            <Bell className="h-3 w-3" /> Activer les rappels
+                            <Bell className="h-3.5 w-3.5" /> Activer les rappels
                           </button>
                         )}
                       </div>
@@ -1402,48 +1450,41 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                 </div>
               )}
 
-              {/* Demandes en cours de traitement par le secrétariat */}
+              {/* Pending Requests */}
               {pendingRequests.map((req) => {
                 const isReport = req.notes_seance?.includes('REPORT');
                 return (
-                  <div 
-                    key={req.id} 
+                  <div
+                    key={req.id}
                     className={`rounded-2xl p-4 border shadow-xs flex items-start gap-3 ${
-                      isReport ? 'bg-purple-50/90 border-purple-200' : 'bg-amber-50/90 border-amber-200'
+                      isReport ? 'bg-purple-50/70 border-purple-200' : 'bg-amber-50/70 border-amber-200'
                     }`}
                   >
-                    <Clock className={`h-5 w-5 flex-shrink-0 mt-0.5 ${isReport ? 'text-purple-600' : 'text-amber-600'}`} />
-                    <div className="flex-1">
-                      <div className="flex items-center justify-between">
-                        <h3 className={`font-bold text-xs uppercase tracking-wider ${isReport ? 'text-purple-900' : 'text-amber-900'}`}>
-                          {isReport ? 'Demande de report en attente' : 'Demande de rendez-vous reçue'}
-                        </h3>
-                        <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
-                          isReport ? 'bg-purple-200 text-purple-800' : 'bg-amber-200 text-amber-800'
-                        }`}>
-                          En cours de validation
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-700 mt-1 font-medium">
-                        {isReport 
-                          ? req.notes_seance?.replace(/\|\|Initial:.*?$/, '')
-                          : `Créneau souhaité : ${parseClinicDate(req.date_heure).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' })} à ${parseClinicDate(req.date_heure).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`
-                        }
+                    <Clock className={`h-5 w-5 shrink-0 mt-0.5 ${isReport ? 'text-purple-600' : 'text-amber-600'}`} />
+                    <div className="flex-1 min-w-0">
+                      <p className={`font-bold text-xs uppercase tracking-wider ${isReport ? 'text-purple-900' : 'text-amber-900'}`}>
+                        {isReport ? 'Demande de report' : 'Demande de RDV'} · En attente
                       </p>
-                      <p className="text-[11px] text-slate-500 mt-1 italic">
-                        Le secrétariat du cabinet a été notifié et valide votre créneau dans les plus brefs délais.
+                      <p className="text-xs text-slate-700 mt-1 font-medium tabular-nums">
+                        {isReport
+                          ? req.notes_seance?.replace(/\|\|Initial:.*?$/, '')
+                          : `Créneau souhaité : ${parseClinicDate(req.date_heure).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' })} à ${parseClinicDate(req.date_heure).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`}
+                      </p>
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Le secrétariat valide votre créneau dans les plus brefs délais.
                       </p>
                     </div>
                   </div>
                 );
               })}
 
+              {/* Unpaid Alert (non-club patients) */}
               {!isClubPlayer && (unpaidPortalBillings.length > 0 || unpaidAppointments.length > 0) && (
-                <div className="bg-orange-50 border border-orange-200 rounded-2xl p-4 flex items-start gap-3 shadow-sm">
-                  <AlertCircle className="h-6 w-6 text-orange-500 flex-shrink-0 mt-0.5" />
+                <div className="bg-orange-50/80 border border-orange-200 rounded-2xl p-4 flex items-start gap-3 shadow-xs">
+                  <AlertCircle className="h-5 w-5 text-orange-600 shrink-0 mt-0.5" />
                   <div>
-                    <h3 className="font-semibold text-orange-800 text-base">Action requise</h3>
-                    <p className="text-sm text-orange-700 mt-1 leading-relaxed">
+                    <h3 className="font-bold text-orange-900 text-sm">Règlement en attente</h3>
+                    <p className="text-xs text-orange-800 mt-1 leading-relaxed tabular-nums">
                       Vous avez{' '}
                       <strong className="font-bold">
                         {unpaidPortalBillings.length || unpaidAppointments.length} séance
@@ -1456,139 +1497,47 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                 </div>
               )}
 
-              {/* Bannière Joueur Conventionné */}
+              {/* Club Player Convention Banner */}
               {isClubPlayer && (
-                <div className="bg-gradient-to-r from-emerald-50 via-teal-50 to-blue-50 border border-emerald-200/80 rounded-2xl p-4 flex items-center justify-between gap-3 shadow-xs">
-                  <div className="flex items-center gap-3">
-                    <div className="h-10 w-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center flex-shrink-0 font-bold shadow-xs">
-                      <Trophy className="h-5 w-5" />
-                    </div>
-                    <div>
-                      <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider bg-emerald-100/90 px-2.5 py-0.5 rounded-full border border-emerald-200">
-                        Club Partenaire Conventionné
-                      </span>
-                      <h3 className="font-black text-slate-900 text-sm mt-1">
-                        {clubName}
-                      </h3>
-                      <p className="text-xs text-slate-600 mt-0.5">
-                        Prise en charge directe par convention du club — Aucun règlement requis au cabinet.
-                      </p>
-                    </div>
+                <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4 flex items-center gap-3.5 shadow-xs">
+                  <div className="h-11 w-11 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                    <Trophy className="h-5 w-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-bold text-emerald-700 uppercase tracking-wider">
+                      Club Partenaire Conventionné
+                    </p>
+                    <h3 className="font-extrabold text-slate-900 text-sm truncate mt-0.5">{clubName}</h3>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Prise en charge directe par convention du club.
+                    </p>
                   </div>
                 </div>
               )}
 
-              {/* Prochaine séance planifiée */}
-              {nextAppointment && nextApptMeta ? (
-                <div className={`rounded-2xl p-4 shadow-sm transition-all border ${
-                  nextApptMeta.urgency === 'today'
-                    ? 'bg-gradient-to-br from-emerald-50 via-white to-teal-50/40 border-emerald-300 ring-1 ring-emerald-200'
-                    : nextApptMeta.urgency === 'tomorrow'
-                    ? 'bg-gradient-to-br from-blue-50 via-white to-indigo-50/40 border-blue-300'
-                    : 'bg-white border-slate-200 hover:border-slate-300'
-                }`}>
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-start gap-3">
-                      <div className={`h-10 w-10 rounded-xl flex items-center justify-center flex-shrink-0 font-bold ${
-                        nextApptMeta.urgency === 'today'
-                          ? 'bg-emerald-600 text-white shadow-xs'
-                          : 'bg-blue-50 text-blue-600'
-                      }`}>
-                        <Calendar className="h-5 w-5" />
-                      </div>
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
-                            Prochaine séance confirmée
-                          </span>
-                          <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
-                            nextApptMeta.urgency === 'today'
-                              ? 'bg-emerald-600 text-white'
-                              : nextApptMeta.urgency === 'tomorrow'
-                              ? 'bg-blue-600 text-white'
-                              : 'bg-blue-100 text-blue-800'
-                          }`}>
-                            {nextApptMeta.badgeLabel}
-                          </span>
-                        </div>
-                        <p className="text-sm font-black text-slate-900 mt-1 capitalize">
-                          {nextApptMeta.fullDateLabel} à {nextApptMeta.timeLabel}
-                        </p>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          {nextAppointment.notes_seance?.replace(/\[DEMANDE.*?\]/g, '') || 'Séance de kinésithérapie'}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Actions : Ajouter au calendrier & Demander un report */}
-                  <div className="mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => downloadRdvCalendarIcs(nextAppointment, `${patient.prenom} ${patient.nom}`)}
-                      className="text-xs font-bold text-blue-700 border-blue-200 hover:bg-blue-50 h-8 rounded-xl flex items-center gap-1.5"
-                    >
-                      <CalendarPlus className="h-3.5 w-3.5" />
-                      Ajouter à l'agenda
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => {
-                        setSelectedApptToReschedule(nextAppointment);
-                        setNewRescheduleDate('');
-                        setNewRescheduleTime('');
-                        setRescheduleMotif('');
-                        setRescheduleModalOpen(true);
-                      }}
-                      className="text-xs font-bold text-slate-700 hover:text-purple-700 hover:bg-purple-50 hover:border-purple-200 h-8 rounded-xl flex items-center gap-1.5"
-                    >
-                      <Clock className="h-3.5 w-3.5 text-purple-600" />
-                      Demander un report
-                    </Button>
-                  </div>
-                </div>
-              ) : pendingRequests.length === 0 ? (
-                <div className="bg-white border border-slate-200 rounded-2xl p-5 text-center shadow-sm">
-                  <div className="h-10 w-10 bg-slate-50 rounded-full flex items-center justify-center mx-auto mb-2">
-                    <Calendar className="h-5 w-5 text-slate-400" />
-                  </div>
-                  <p className="text-sm font-medium text-slate-600">Aucune séance prévue prochainement.</p>
-                </div>
-              ) : null}
-
-              {/* Autres rendez-vous à venir */}
+              {/* Other Upcoming Appointments */}
               {upcomingAppointments.length > 1 && (
-                <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2.5">
+                <div className="bg-white border border-slate-200/80 rounded-2xl p-4 shadow-xs space-y-2.5">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
-                      <Calendar className="h-3.5 w-3.5 text-blue-600" />
-                      Autres rendez-vous programmés ({upcomingAppointments.length - 1})
-                    </span>
-                    <span className="text-[10px] font-semibold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-full border border-blue-100">
-                      Confirmés
+                      <Calendar className="h-4 w-4 text-blue-600" />
+                      Autres RDV confirmés ({upcomingAppointments.length - 1})
                     </span>
                   </div>
                   <div className="divide-y divide-slate-100">
                     {upcomingAppointments.slice(1).map((appt) => (
-                      <div key={appt.id} className="py-2.5 first:pt-1 last:pb-1 flex items-center justify-between gap-3 text-xs">
-                        <div className="flex items-start gap-2.5">
-                          <div className="h-2 w-2 rounded-full bg-blue-500 mt-1.5 flex-shrink-0" />
-                          <div>
-                            <p className="font-bold text-slate-900 capitalize">
-                              {parseClinicDate(appt.date_heure).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' })} à {parseClinicDate(appt.date_heure).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
-                            </p>
-                            <p className="text-[11px] text-slate-500 mt-0.5">
-                              {appt.notes_seance?.replace(/\[DEMANDE.*?\]/g, '') || 'Séance de kinésithérapie'}
-                            </p>
-                          </div>
+                      <div key={appt.id} className="py-3 first:pt-1 last:pb-1 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-xs sm:text-sm font-bold text-slate-900 capitalize tabular-nums">
+                            {parseClinicDate(appt.date_heure).toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' })} · {parseClinicDate(appt.date_heure).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
+                          </p>
+                          <p className="text-xs text-slate-500 mt-0.5 truncate">
+                            {appt.notes_seance?.replace(/\[DEMANDE.*?\]/g, '') || 'Séance de kinésithérapie'}
+                          </p>
                         </div>
                         <Button
                           type="button"
-                          variant="ghost"
+                          variant="outline"
                           size="sm"
                           onClick={() => {
                             setSelectedApptToReschedule(appt);
@@ -1597,442 +1546,519 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                             setRescheduleMotif('');
                             setRescheduleModalOpen(true);
                           }}
-                          className="text-[11px] font-semibold text-slate-600 hover:text-purple-700 hover:bg-purple-50 h-7 px-2 rounded-lg"
+                          className="min-h-[40px] px-3 text-xs font-semibold text-slate-700 border-slate-200 rounded-xl shrink-0"
                         >
-                          Changer
+                          Reporter
                         </Button>
                       </div>
                     ))}
                   </div>
                 </div>
               )}
-            </div>
 
-            {/* Suivi Quotidien de la Douleur (Échelle EVA 1 à 10) */}
-            <section
-              ref={evaSectionRef}
-              className={`bg-white rounded-2xl shadow-sm border overflow-hidden transition-all duration-500 ${
-                evaHighlight
-                  ? 'border-rose-400 ring-4 ring-rose-500/20'
-                  : 'border-slate-100'
-              }`}
-            >
-              <div className="p-4 border-b border-slate-50 flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                  <div className="h-8 w-8 rounded-xl bg-rose-50 text-rose-500 flex items-center justify-center font-bold">
-                    <HeartPulse className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <h2 className="text-sm font-bold text-slate-900">Mon niveau de douleur aujourd'hui</h2>
-                    <p className="text-[11px] text-slate-500">Échelle EVA de 1 (très faible) à 10 (insupportable)</p>
-                  </div>
-                </div>
-                {hasLoggedEvaToday && (
-                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-100">
-                    <CheckCircle className="h-3 w-3" /> Noté
-                  </span>
-                )}
-              </div>
-
-              <div className="p-4 space-y-4">
-                {/* 10-point Scale Buttons */}
-                <div className="space-y-1.5">
-                  <div className="flex justify-between text-[11px] font-semibold text-slate-400 px-0.5">
-                    <span>1 (Minimale)</span>
-                    <span>5 (Modérée)</span>
-                    <span>10 (Insupportable)</span>
-                  </div>
-                  <div className="grid grid-cols-10 gap-1 sm:gap-1.5">
-                    {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((num) => {
-                      const isSelected = painLevel === num;
-                      const details = getPainDetails(num);
-                      return (
-                        <button
-                          key={num}
-                          type="button"
-                          onClick={() => setPainLevel(num)}
-                          className={`h-10 rounded-xl font-bold text-sm transition-all duration-150 flex flex-col items-center justify-center border ${
-                            isSelected
-                              ? details.btnActive + ' scale-105 z-10'
-                              : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200/80 hover:border-slate-300'
-                          }`}
-                        >
-                          <span>{num}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Score Meaning & Feedback Display */}
-                {(() => {
-                  const details = getPainDetails(painLevel);
-                  return (
-                    <div className={`p-3 rounded-xl border flex items-start gap-3 transition-all ${details.badgeBg}`}>
-                      <span className="text-2xl flex-shrink-0">{details.emoji}</span>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-sm">Score : {painLevel} / 10</span>
-                          <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-white/70 border border-current">
-                            {details.label}
-                          </span>
-                        </div>
-                        <p className="text-xs mt-1 opacity-90 leading-relaxed">
-                          {details.desc}
-                        </p>
-                      </div>
+              {/* Daily EVA Pain Evaluation (Mobile-friendly 5x2 Grid >= 44px touch buttons) */}
+              <section
+                ref={evaSectionRef}
+                className={`bg-white rounded-2xl shadow-xs border overflow-hidden transition-all duration-500 ${
+                  evaHighlight ? 'border-rose-400 ring-4 ring-rose-500/20' : 'border-slate-200/80'
+                }`}
+              >
+                <div className="p-4 border-b border-slate-100 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="h-10 w-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+                      <HeartPulse className="h-5 w-5" />
                     </div>
-                  );
-                })()}
-
-                {/* Note/Context Input */}
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-slate-600 flex items-center justify-between">
-                    <span>Précision / Moment (facultatif)</span>
-                    <span className="text-[10px] text-slate-400">Ex: au réveil, genou droit...</span>
-                  </label>
-                  <input
-                    type="text"
-                    value={painNote}
-                    onChange={(e) => setPainNote(e.target.value)}
-                    placeholder="Ex: Douleur au bas du dos après la marche..."
-                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-slate-50/50 focus:bg-white focus:ring-2 focus:ring-mint-500 focus:border-mint-500 transition-colors"
-                  />
-                </div>
-
-                {/* Success Message */}
-                {painSuccessMsg && (
-                  <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium flex items-center gap-2 animate-in fade-in">
-                    <CheckCircle className="h-4 w-4 text-emerald-600 flex-shrink-0" />
-                    <span>{painSuccessMsg}</span>
+                    <div className="min-w-0">
+                      <h2 className="text-sm font-bold text-slate-900">Douleur du jour (Échelle EVA)</h2>
+                      <p className="text-xs text-slate-500">De 1 (très faible) à 10 (insupportable)</p>
+                    </div>
                   </div>
-                )}
-
-                {/* Action Buttons */}
-                <div className="flex items-center gap-2 pt-1">
-                  <Button
-                    onClick={() => handleSavePain()}
-                    disabled={painSaving}
-                    className="flex-1 bg-mint-600 hover:bg-mint-700 text-white font-medium text-xs py-2 h-9 rounded-xl shadow-sm"
-                  >
-                    {painSaving ? 'Enregistrement...' : hasLoggedEvaToday ? "Mettre à jour l'évaluation du jour" : "Valider mon niveau de douleur"}
-                  </Button>
-
-                  {painLogs.length > 0 && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      onClick={() => setShowPainHistory(!showPainHistory)}
-                      className="text-xs text-slate-600 border-slate-200 h-9 px-3 rounded-xl hover:bg-slate-50"
-                    >
-                      {showPainHistory ? 'Masquer le suivi' : `Graphique & Suivi (${painLogs.length})`}
-                    </Button>
+                  {hasLoggedEvaToday && (
+                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 shrink-0">
+                      <CheckCircle className="h-4 w-4" /> Noté
+                    </span>
                   )}
                 </div>
 
-                {/* 30-Day Evolution Chart & Pain History */}
-                {showPainHistory && painLogs.length > 0 && (
-                  <div className="pt-3 border-t border-slate-100 space-y-3 animate-in fade-in duration-200">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-xs font-bold text-slate-700">
-                        {painViewMode === 'chart' ? "Courbe d'évolution (30 jours)" : "Historique des évaluations"}
-                      </h3>
-                      <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg text-[11px]">
-                        <button
-                          type="button"
-                          onClick={() => setPainViewMode('chart')}
-                          className={`px-2 py-0.5 rounded-md font-medium transition-all ${
-                            painViewMode === 'chart'
-                              ? 'bg-white text-slate-900 shadow-xs font-bold'
-                              : 'text-slate-500 hover:text-slate-800'
-                          }`}
-                        >
-                          Graphique
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPainViewMode('list')}
-                          className={`px-2 py-0.5 rounded-md font-medium transition-all ${
-                            painViewMode === 'list'
-                              ? 'bg-white text-slate-900 shadow-xs font-bold'
-                              : 'text-slate-500 hover:text-slate-800'
-                          }`}
-                        >
-                          Liste
-                        </button>
-                      </div>
+                <div className="p-4 space-y-4">
+                  <div className="space-y-2">
+                    <div className="flex justify-between text-[11px] font-semibold text-slate-400 px-0.5">
+                      <span>1 · Minimale</span>
+                      <span>5 · Modérée</span>
+                      <span>10 · Aiguë</span>
                     </div>
+                    <div className="grid grid-cols-5 sm:grid-cols-10 gap-2">
+                      {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((num) => {
+                        const isSelected = painLevel === num;
+                        const details = getPainDetails(num);
+                        return (
+                          <button
+                            key={num}
+                            type="button"
+                            onClick={() => setPainLevel(num)}
+                            className={`min-h-[44px] rounded-xl font-bold text-sm tabular-nums transition-all duration-150 flex items-center justify-center border cursor-pointer active:scale-95 ${
+                              isSelected
+                                ? details.btnActive + ' scale-[1.03] z-10'
+                                : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            {num}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
-                    {painViewMode === 'chart' ? (
-                      <PainEvolutionChart logs={painLogs} daysCount={30} />
-                    ) : (
-                      <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
-                        {painLogs.slice(0, 14).map((log) => {
-                          const logDetails = getPainDetails(log.score);
-                          return (
-                            <div
-                              key={log.id}
-                              className="p-2.5 bg-slate-50/70 border border-slate-100 rounded-xl flex items-center justify-between text-xs"
-                            >
-                              <div className="flex items-center gap-2.5">
-                                <span className={`h-6 w-6 rounded-lg flex items-center justify-center font-bold text-xs ${logDetails.btnActive}`}>
-                                  {log.score}
-                                </span>
-                                <div>
-                                  <p className="font-semibold text-slate-800">
-                                    {new Date(log.date).toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' })}
-                                    {log.note && <span className="font-normal text-slate-500 ml-1.5">— {log.note}</span>}
-                                  </p>
-                                  <p className="text-[10px] text-slate-400">
-                                    {new Date(log.date).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })} • {logDetails.label}
-                                  </p>
-                                </div>
-                              </div>
-                              <span className="text-base">{logDetails.emoji}</span>
-                            </div>
-                          );
-                        })}
+                  {(() => {
+                    const details = getPainDetails(painLevel);
+                    return (
+                      <div className={`p-3.5 rounded-xl border flex items-start gap-3 ${details.badgeBg}`}>
+                        <span className="text-2xl shrink-0">{details.emoji}</span>
+                        <div className="flex-1 min-w-0">
+                          <p className="font-bold text-sm tabular-nums">
+                            Score : {painLevel}/10 · {details.label}
+                          </p>
+                          <p className="text-xs mt-1 opacity-90 leading-relaxed">{details.desc}</p>
+                        </div>
                       </div>
+                    );
+                  })()}
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-semibold text-slate-700 block">
+                      Précision ou moment (facultatif)
+                    </label>
+                    <input
+                      type="text"
+                      value={painNote}
+                      onChange={(e) => setPainNote(e.target.value)}
+                      placeholder="Ex: au réveil, après la marche..."
+                      className="w-full h-11 px-3.5 text-base sm:text-sm border border-slate-200 rounded-xl bg-slate-50 focus:bg-white focus:ring-2 focus:ring-mint-500/20 focus:border-mint-500 transition-colors"
+                    />
+                  </div>
+
+                  {painSuccessMsg && (
+                    <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium flex items-center gap-2">
+                      <CheckCircle className="h-4 w-4 text-emerald-600 shrink-0" />
+                      <span>{painSuccessMsg}</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
+                    <Button
+                      onClick={() => handleSavePain()}
+                      disabled={painSaving}
+                      className="flex-1 min-h-[46px] bg-mint-600 hover:bg-mint-700 text-white font-bold text-sm rounded-xl shadow-xs"
+                    >
+                      {painSaving
+                        ? 'Enregistrement...'
+                        : hasLoggedEvaToday
+                        ? "Mettre à jour mon score du jour"
+                        : 'Valider mon niveau de douleur'}
+                    </Button>
+
+                    {painLogs.length > 0 && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => setShowPainHistory(!showPainHistory)}
+                        className="min-h-[44px] text-xs font-semibold text-slate-700 border-slate-200 px-4 rounded-xl hover:bg-slate-50"
+                      >
+                        {showPainHistory ? 'Masquer suivi' : `Suivi (${painLogs.length})`}
+                      </Button>
                     )}
                   </div>
-                )}
-              </div>
-            </section>
 
-
-            {/* Suivi des Séances / Règlements */}
-            {isClubPlayer ? (
-              <section>
-                <div className="flex items-center justify-between mb-3 px-1">
-                  <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-                    <Activity className="h-5 w-5 text-mint-600" />
-                    Historique de mes séances
-                  </h2>
-                  <span className="text-xs font-semibold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-100 flex items-center gap-1">
-                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-                    Convention {clubName}
-                  </span>
-                </div>
-                <div className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden divide-y divide-slate-50">
-                  {pastAppointments.length === 0 ? (
-                    <div className="p-6 text-center text-sm text-slate-500">Aucune séance passée enregistrée.</div>
-                  ) : (
-                    pastAppointments.map(app => (
-                      <div key={app.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between hover:bg-slate-50 transition-colors gap-3">
-                        <div>
-                          <p className="text-sm font-bold text-slate-900 capitalize">
-                            {parseClinicDate(app.date_heure).toLocaleDateString('fr-FR', { weekday: 'long', day: '2-digit', month: 'long', year: 'numeric' })} à {parseClinicDate(app.date_heure).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
-                          </p>
-                          <p className="text-xs text-slate-600 mt-1 flex items-center gap-1.5 font-medium">
-                            <Activity className="h-3.5 w-3.5 text-mint-500 flex-shrink-0" />
-                            {app.notes_seance?.replace(/\[DEMANDE.*?\]/g, '') || 'Séance de soins et rééducation'}
-                          </p>
+                  {showPainHistory && painLogs.length > 0 && (
+                    <div className="pt-3 border-t border-slate-100 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-xs font-bold text-slate-700">
+                          {painViewMode === 'chart' ? 'Évolution (30 jours)' : 'Historique des scores'}
+                        </h3>
+                        <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+                          <button
+                            type="button"
+                            onClick={() => setPainViewMode('chart')}
+                            className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-all ${
+                              painViewMode === 'chart'
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-500 hover:text-slate-800'
+                            }`}
+                          >
+                            Graphique
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPainViewMode('list')}
+                            className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-all ${
+                              painViewMode === 'list'
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-500 hover:text-slate-800'
+                            }`}
+                          >
+                            Liste
+                          </button>
                         </div>
-                        <div className="flex items-center">
-                          <div className="flex items-center gap-1.5 text-emerald-700 bg-emerald-50 px-3 py-1.5 rounded-full text-xs font-bold border border-emerald-100">
-                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-                            Séance réalisée
+                      </div>
+
+                      {painViewMode === 'chart' ? (
+                        <PainEvolutionChart logs={painLogs} daysCount={30} />
+                      ) : (
+                        <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                          {painLogs.slice(0, 14).map((log) => {
+                            const logDetails = getPainDetails(log.score);
+                            return (
+                              <div
+                                key={log.id}
+                                className="p-3 bg-slate-50 border border-slate-100 rounded-xl flex items-center justify-between gap-2 text-xs"
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <span className={`h-8 w-8 rounded-lg flex items-center justify-center font-bold text-xs shrink-0 tabular-nums ${logDetails.btnActive}`}>
+                                    {log.score}
+                                  </span>
+                                  <div className="min-w-0">
+                                    <p className="font-semibold text-slate-900 truncate tabular-nums">
+                                      {new Date(log.date).toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' })}
+                                      {log.note && <span className="font-normal text-slate-500 ml-1.5">· {log.note}</span>}
+                                    </p>
+                                    <p className="text-[11px] text-slate-500 tabular-nums">
+                                      {new Date(log.date).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })} · {logDetails.label}
+                                    </p>
+                                  </div>
+                                </div>
+                                <span className="text-lg shrink-0">{logDetails.emoji}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+
+            {/* Secondary Column (Exercises Preview, Sessions / Payments, Direct Contact, Reviews) */}
+            <div className="lg:col-span-5 space-y-4">
+              {exercises.length > 0 && (
+                <section className="bg-slate-900 text-white rounded-2xl p-4 sm:p-5 shadow-sm space-y-3.5 border border-slate-800">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="h-10 w-10 bg-rose-600 rounded-xl flex items-center justify-center text-white shrink-0">
+                        <Play className="h-5 w-5 fill-current" />
+                      </div>
+                      <div className="min-w-0">
+                        <h3 className="font-bold text-sm text-white truncate">
+                          Exercices vidéo ({exercises.length})
+                        </h3>
+                        <p className="text-xs text-slate-300 truncate">Prescrits par votre kiné</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('exercices')}
+                      className="min-h-[40px] px-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-emerald-300 shrink-0 transition-colors"
+                    >
+                      Voir tout
+                    </button>
+                  </div>
+
+                  <div className="space-y-3">
+                    {exercises.slice(0, 2).map((ex, idx) => (
+                      <div key={ex.id || idx} className="bg-slate-950/80 rounded-xl overflow-hidden border border-slate-800">
+                        <div className="aspect-video w-full bg-black relative">
+                          {ex.url.startsWith('data:video') ? (
+                            <video src={ex.url} controls className="w-full h-full object-cover" />
+                          ) : (
+                            <iframe
+                              src={ex.url}
+                              title={ex.title}
+                              className="w-full h-full border-0"
+                              referrerPolicy="strict-origin-when-cross-origin"
+                              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                              allowFullScreen
+                            />
+                          )}
+                        </div>
+                        <div className="p-3.5 space-y-2">
+                          <h4 className="font-bold text-sm text-white line-clamp-1">{ex.title}</h4>
+                          {ex.instructions && (
+                            <p className="text-xs text-amber-200 bg-amber-950/50 border border-amber-800/40 p-2.5 rounded-xl leading-relaxed">
+                              <span className="font-semibold text-amber-100">Consigne :</span> {ex.instructions}
+                            </p>
+                          )}
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <span className="text-[11px] text-slate-400 tabular-nums">
+                              {new Date(ex.date).toLocaleDateString('fr-FR')}
+                            </span>
+                            {ex.originalUrl && (
+                              <a
+                                href={ex.originalUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="min-h-[38px] inline-flex items-center gap-1.5 text-xs bg-rose-600 hover:bg-rose-700 text-white px-3 rounded-lg font-semibold transition-colors"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" /> YouTube
+                              </a>
+                            )}
                           </div>
                         </div>
                       </div>
-                    ))
-                  )}
-                </div>
-              </section>
-            ) : (
-              <section>
-                <h2 className="text-lg font-bold text-slate-900 mb-3 flex items-center gap-2 px-1">
-                  <CreditCard className="h-5 w-5 text-primary-500" />
-                  Suivi des Règlements
-                </h2>
-                <div className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden divide-y divide-slate-50">
-                  {pastAppointments.length === 0 ? (
-                    <div className="p-6 text-center text-sm text-slate-500">Aucun historique disponible.</div>
-                  ) : (
-                    pastAppointments.map(app => {
-                      const billing = billings.find(b => b.appointment_id === app.id);
-                      const isPaid = app.statut === 'Effectué' || (billing && isPaidBillingStatus(billing.statut));
-                      
-                      return (
-                        <div key={app.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between hover:bg-slate-50 transition-colors gap-3">
-                          <div>
-                            <p className="text-sm font-semibold text-slate-900">
-                              {parseClinicDate(app.date_heure).toLocaleDateString('fr-FR', { day: '2-digit', month: 'long', year: 'numeric' })} à {parseClinicDate(app.date_heure).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
-                            </p>
-                            <p className="text-xs text-slate-500 mt-1 flex items-center gap-1">
-                              <Activity className="h-3 w-3" /> {app.notes_seance?.replace(/\[DEMANDE.*?\]/g, '') || 'Séance de suivi'}
-                            </p>
-                          </div>
-                          <div className="flex items-center justify-between sm:flex-col sm:items-end gap-2">
-                            {isPaid ? (
-                              <div className="flex items-center gap-1.5 text-mint-700 bg-mint-50 px-3 py-1.5 rounded-full text-xs font-bold border border-mint-100">
-                                <CheckCircle className="h-3.5 w-3.5" /> Réglé{billing ? ` (${formatMoney(billing.montant)} DH)` : ''}
-                              </div>
-                            ) : (
-                              <div className="flex items-center gap-1.5 text-orange-700 bg-orange-50 px-3 py-1.5 rounded-full text-xs font-bold border border-orange-100">
-                                <Clock className="h-3.5 w-3.5" /> En attente{billing ? ` (${formatMoney(billing.montant)} DH)` : ''}
-                              </div>
-                            )}
-                            {isPaid && billing && (
-                              <button 
-                                onClick={() => downloadReceipt(billing, app)}
-                                className="text-xs font-medium text-slate-500 hover:text-mint-600 flex items-center gap-1 bg-white border border-slate-200 px-2 py-1 rounded shadow-sm"
-                              >
-                                <Download className="h-3 w-3" /> Reçu ({formatMoney(billing.montant)} DH)
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </section>
-            )}
+                    ))}
+                  </div>
+                </section>
+              )}
 
-            {/* Section Avis */}
-            <div className="pt-2">
+              {/* Sessions / Payments Tracking */}
+              {isClubPlayer ? (
+                <section className="bg-white rounded-2xl shadow-xs border border-slate-200/80 overflow-hidden">
+                  <div className="p-4 border-b border-slate-100 flex items-center justify-between gap-2">
+                    <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                      <Activity className="h-4 w-4 text-mint-600" />
+                      Historique des séances
+                    </h2>
+                    <span className="text-xs font-semibold text-emerald-700 flex items-center gap-1">
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      {clubName}
+                    </span>
+                  </div>
+                  <div className="divide-y divide-slate-100">
+                    {pastAppointments.length === 0 ? (
+                      <div className="p-6 text-center text-xs text-slate-500">Aucune séance passée enregistrée.</div>
+                    ) : (
+                      pastAppointments.slice(0, 8).map((app) => (
+                        <div key={app.id} className="p-4 flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="text-xs sm:text-sm font-bold text-slate-900 capitalize tabular-nums">
+                              {parseClinicDate(app.date_heure).toLocaleDateString('fr-FR', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })} · {parseClinicDate(app.date_heure).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
+                            </p>
+                            <p className="text-xs text-slate-500 mt-0.5 truncate">
+                              {app.notes_seance?.replace(/\[DEMANDE.*?\]/g, '') || 'Séance de soins et rééducation'}
+                            </p>
+                          </div>
+                          <span className="text-xs font-bold text-emerald-700 shrink-0 flex items-center gap-1">
+                            <CheckCircle2 className="h-4 w-4" /> Réalisée
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </section>
+              ) : (
+                <section className="bg-white rounded-2xl shadow-xs border border-slate-200/80 overflow-hidden">
+                  <div className="p-4 border-b border-slate-100 flex items-center gap-2">
+                    <CreditCard className="h-4 w-4 text-primary-600" />
+                    <h2 className="text-sm font-bold text-slate-900">Suivi des règlements</h2>
+                  </div>
+                  <div className="divide-y divide-slate-100">
+                    {pastAppointments.length === 0 ? (
+                      <div className="p-6 text-center text-xs text-slate-500">Aucun historique disponible.</div>
+                    ) : (
+                      pastAppointments.slice(0, 8).map((app) => {
+                        const billing = billings.find((b) => b.appointment_id === app.id);
+                        const isPaid = app.statut === 'Effectué' || (billing && isPaidBillingStatus(billing.statut));
+
+                        return (
+                          <div key={app.id} className="p-4 flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <p className="text-xs sm:text-sm font-semibold text-slate-900 tabular-nums">
+                                {parseClinicDate(app.date_heure).toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', year: 'numeric' })} · {parseClinicDate(app.date_heure).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
+                              </p>
+                              <p className="text-xs text-slate-500 mt-0.5 truncate">
+                                {app.notes_seance?.replace(/\[DEMANDE.*?\]/g, '') || 'Séance de suivi'}
+                              </p>
+                            </div>
+                            <div className="flex flex-col items-end gap-1.5 shrink-0">
+                              <span
+                                className={`text-xs font-bold tabular-nums flex items-center gap-1 ${
+                                  isPaid ? 'text-emerald-700' : 'text-orange-700'
+                                }`}
+                              >
+                                {isPaid ? <CheckCircle className="h-3.5 w-3.5" /> : <Clock className="h-3.5 w-3.5" />}
+                                {isPaid ? 'Réglé' : 'En attente'}
+                                {billing ? ` · ${formatMoney(billing.montant)} DH` : ''}
+                              </span>
+                              {isPaid && billing && (
+                                <button
+                                  type="button"
+                                  onClick={() => downloadReceipt(billing, app)}
+                                  className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold text-slate-700 hover:text-mint-700 bg-slate-50 hover:bg-mint-50 border border-slate-200 flex items-center gap-1"
+                                >
+                                  <Download className="h-3.5 w-3.5" /> Reçu
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {/* Direct Cabinet Contact Card (No floating overlap with bottom nav) */}
+              <section className="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-xs space-y-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Contacter le cabinet</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">Une question sur votre séance ou votre suivi ?</p>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <a
+                    href="https://wa.me/212678646401"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[46px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors active:scale-[0.98]"
+                  >
+                    <MessageCircle className="h-4 w-4" />
+                    WhatsApp
+                  </a>
+                  <a
+                    href="tel:+212678646401"
+                    className="min-h-[46px] rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors active:scale-[0.98]"
+                  >
+                    <Phone className="h-4 w-4" />
+                    Appeler
+                  </a>
+                </div>
+              </section>
+
               <ReviewSection patientName={`${patient.prenom} ${patient.nom}`} />
             </div>
-          </>
+          </div>
         )}
 
         {/* Tab Vidéos & Exercices */}
         {activeTab === 'exercices' && (
           <div className="space-y-4">
-            <div className="bg-gradient-to-r from-slate-900 to-slate-800 text-white rounded-2xl p-5 shadow-sm space-y-2">
-              <div className="flex items-center gap-2.5">
-                <div className="h-9 w-9 bg-red-600 rounded-xl flex items-center justify-center text-white shadow-sm flex-shrink-0">
-                  <Play className="h-5 w-5 fill-current" />
-                </div>
-                <div>
-                  <h3 className="font-bold text-base text-white">Programme d'exercices à domicile</h3>
-                  <p className="text-xs text-slate-300">Exercices personnalisés prescrits par votre kinésithérapeute</p>
-                </div>
+            <div className="bg-slate-900 text-white rounded-2xl p-5 shadow-sm flex items-center gap-3.5">
+              <div className="h-11 w-11 bg-rose-600 rounded-xl flex items-center justify-center text-white shrink-0">
+                <Play className="h-5 w-5 fill-current" />
               </div>
-              <p className="text-xs text-slate-300 leading-relaxed pt-1">
-                Visionnez les vidéos d'exercices recommandées pour accompagner vos séances et favoriser votre récupération.
-              </p>
+              <div className="min-w-0">
+                <h2 className="font-bold text-base text-white">Programme d'exercices à domicile</h2>
+                <p className="text-xs text-slate-300 mt-0.5">
+                  Vidéos personnalisées prescrites par votre kinésithérapeute
+                </p>
+              </div>
             </div>
 
             {exercises.length === 0 ? (
-              <div className="bg-white rounded-2xl p-8 text-center border border-dashed border-slate-300 space-y-3 shadow-sm">
-                <div className="h-12 w-12 bg-red-50 text-red-500 rounded-full flex items-center justify-center mx-auto">
+              <div className="bg-white rounded-2xl p-8 text-center border border-dashed border-slate-300 space-y-3 shadow-xs">
+                <div className="h-12 w-12 bg-rose-50 text-rose-500 rounded-full flex items-center justify-center mx-auto">
                   <Play className="h-6 w-6" />
                 </div>
-                <h4 className="font-bold text-slate-800 text-base">Aucun exercice prescrit pour l'instant</h4>
+                <h3 className="font-bold text-slate-900 text-base">Aucun exercice prescrit pour l'instant</h3>
                 <p className="text-xs text-slate-500 max-w-sm mx-auto leading-relaxed">
-                  Votre kinésithérapeute n'a pas encore assigné d'exercices vidéo à votre dossier. Dès qu'un exercice vous sera attribué en séance, il apparaîtra automatiquement ici.
+                  Votre kinésithérapeute n'a pas encore assigné d'exercices vidéo à votre dossier. Dès qu'un exercice vous sera attribué, il apparaîtra ici.
                 </p>
               </div>
             ) : (
-              <div className="space-y-4">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 {exercises.map((ex, idx) => (
-                  <div key={ex.id || idx} className="bg-white rounded-2xl shadow-sm border border-slate-200/80 overflow-hidden">
+                  <div key={ex.id || idx} className="bg-white rounded-2xl shadow-xs border border-slate-200/80 overflow-hidden flex flex-col">
                     <div className="aspect-video bg-black relative">
                       {ex.url.startsWith('data:video') ? (
                         <video src={ex.url} controls className="w-full h-full object-cover" />
                       ) : (
-                        <iframe 
-                          src={ex.url} 
+                        <iframe
+                          src={ex.url}
                           title={ex.title}
                           className="w-full h-full border-0"
                           referrerPolicy="strict-origin-when-cross-origin"
-                          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" 
+                          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
                           allowFullScreen
                         />
                       )}
                     </div>
-                    <div className="p-4 space-y-3">
-                      <div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[11px] font-bold text-red-600 bg-red-50 px-2 py-0.5 rounded-md uppercase tracking-wider">
-                            Exercice {idx + 1}
-                          </span>
-                          <span className="text-xs text-slate-400">
-                            Ajouté le {new Date(ex.date).toLocaleDateString('fr-FR')}
-                          </span>
-                        </div>
-                        <h4 className="font-bold text-slate-900 text-base mt-1.5">{ex.title}</h4>
+                    <div className="p-4 space-y-3 flex-1 flex flex-col justify-between">
+                      <div className="space-y-2">
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-rose-600 tabular-nums">
+                          Exercice {idx + 1} · Ajouté le {new Date(ex.date).toLocaleDateString('fr-FR')}
+                        </p>
+                        <h4 className="font-bold text-slate-900 text-base">{ex.title}</h4>
+                        {ex.instructions && (
+                          <div className="bg-amber-50 border border-amber-200/80 rounded-xl p-3 text-xs text-slate-800 space-y-1">
+                            <p className="font-bold text-amber-950">Consignes du kiné :</p>
+                            <p className="text-slate-700 leading-relaxed">{ex.instructions}</p>
+                          </div>
+                        )}
                       </div>
 
-                      {ex.instructions && (
-                        <div className="bg-amber-50/90 border border-amber-200/80 rounded-xl p-3 text-xs text-slate-800 space-y-1">
-                          <p className="font-bold text-amber-900 flex items-center gap-1.5">
-                            📌 Consignes du kiné :
-                          </p>
-                          <p className="text-slate-700 leading-relaxed pl-5">
-                            {ex.instructions}
-                          </p>
-                        </div>
-                      )}
-
-                      <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                      <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
                         {ex.originalUrl ? (
-                          <a 
-                            href={ex.originalUrl} 
-                            target="_blank" 
+                          <a
+                            href={ex.originalUrl}
+                            target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-red-600 hover:text-red-700 bg-red-50 hover:bg-red-100 px-3 py-1.5 rounded-lg transition-colors"
+                            className="min-h-[44px] inline-flex items-center gap-1.5 text-xs font-bold text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 px-3.5 rounded-xl transition-colors"
                           >
-                            <ExternalLink className="h-3.5 w-3.5" /> Ouvrir sur YouTube
+                            <ExternalLink className="h-4 w-4" /> Ouvrir sur YouTube
                           </a>
                         ) : <div />}
 
-                        <span className="text-[11px] text-emerald-700 font-semibold flex items-center gap-1">
-                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> Prescrit pour votre traitement
+                        <span className="text-xs text-emerald-700 font-semibold flex items-center gap-1">
+                          <CheckCircle2 className="h-4 w-4 text-emerald-600" /> Prescrit
                         </span>
                       </div>
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
 
-                <div className="bg-blue-50 border border-blue-200/80 rounded-2xl p-4 text-xs text-blue-900 space-y-1">
-                  <p className="font-bold flex items-center gap-1.5">
-                    💡 Conseils pour votre rééducation :
-                  </p>
-                  <p className="text-blue-800 leading-relaxed">
-                    Effectuez ces mouvements lentement et en respirant calmement. En cas de douleur aiguë ou anormale, stoppez l'exercice et signalez-le à votre kinésithérapeute lors de votre prochaine séance.
-                  </p>
-                </div>
+            {exercises.length > 0 && (
+              <div className="bg-blue-50 border border-blue-200/80 rounded-2xl p-4 text-xs text-blue-900 space-y-1">
+                <p className="font-bold">Conseils pour votre rééducation</p>
+                <p className="text-blue-800 leading-relaxed">
+                  Effectuez ces mouvements lentement et en respirant calmement. En cas de douleur aiguë, stoppez l'exercice et signalez-le lors de votre prochaine séance.
+                </p>
               </div>
             )}
           </div>
         )}
 
+        {/* Tab Documents */}
         {activeTab === 'documents' && (
-          <div className="space-y-4">
-            
-            <div className="flex gap-3">
-              <Button onClick={() => fileInputRef.current?.click()} className="flex-1 bg-mint-600 hover:bg-mint-700 text-white shadow-sm flex items-center justify-center gap-2">
-                <Upload className="h-4 w-4" /> Importer un document
+          <div className="max-w-2xl mx-auto space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Button
+                onClick={() => fileInputRef.current?.click()}
+                className="min-h-[48px] bg-mint-600 hover:bg-mint-700 text-white rounded-2xl shadow-xs flex items-center justify-center gap-2 font-bold text-sm"
+              >
+                <Upload className="h-4 w-4" /> Importer un fichier
               </Button>
-              <Button onClick={() => {
+              <Button
+                onClick={() => {
                   if (fileInputRef.current) {
-                    fileInputRef.current.capture = "environment";
+                    fileInputRef.current.capture = 'environment';
                     fileInputRef.current.click();
                   }
-                }} 
-                className="bg-slate-800 hover:bg-slate-900 text-white shadow-sm flex items-center justify-center gap-2"
+                }}
+                className="min-h-[48px] bg-slate-900 hover:bg-slate-800 text-white rounded-2xl shadow-xs flex items-center justify-center gap-2 font-bold text-sm"
               >
-                <Camera className="h-4 w-4" />
+                <Camera className="h-4 w-4" /> Prendre une photo
               </Button>
             </div>
-            
-            <input 
-              type="file" 
+
+            <input
+              type="file"
               accept="image/*,application/pdf"
-              ref={fileInputRef} 
-              className="hidden" 
+              ref={fileInputRef}
+              className="hidden"
               onChange={handleFileUpload}
             />
 
-            {localDocs.length > 0 ? (
-              <div className="space-y-3">
-                <h3 className="text-sm font-bold text-slate-900 mb-2 px-1">Mes documents envoyés</h3>
-                {localDocs.map(doc => (
-                  <div key={doc.id} className="bg-white p-3 rounded-xl shadow-sm border border-slate-100 flex items-center gap-3">
-                    <div className="h-12 w-12 bg-slate-50 rounded-lg flex items-center justify-center flex-shrink-0 border border-slate-100 overflow-hidden">
+            {localDocs.length > 0 && (
+              <div className="space-y-2.5">
+                <h3 className="text-sm font-bold text-slate-900 px-1">
+                  Mes documents envoyés ({localDocs.length})
+                </h3>
+                {localDocs.map((doc) => (
+                  <div
+                    key={doc.id}
+                    className="bg-white p-3.5 rounded-2xl shadow-xs border border-slate-200/80 flex items-center gap-3"
+                  >
+                    <div className="h-12 w-12 bg-slate-50 rounded-xl flex items-center justify-center shrink-0 border border-slate-200/80 overflow-hidden">
                       {doc.type.startsWith('image/') ? (
                         <img src={doc.dataUrl} alt={doc.name} className="h-full w-full object-cover" />
                       ) : (
@@ -2041,90 +2067,99 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                     </div>
                     <div className="flex-1 min-w-0">
                       <p className="text-sm font-semibold text-slate-900 truncate">{doc.name}</p>
-                      <p className="text-xs text-slate-500">
-                        {new Date(doc.date).toLocaleDateString('fr-FR')} • {doc.type.startsWith('image/') ? 'Image' : 'Document'}
+                      <p className="text-xs text-slate-500 tabular-nums mt-0.5">
+                        {new Date(doc.date).toLocaleDateString('fr-FR')} · {doc.type.startsWith('image/') ? 'Image' : 'Document'}
                       </p>
                     </div>
-                    <button 
+                    <button
+                      type="button"
                       onClick={() => handleDeleteDoc(doc.id)}
-                      className="p-2 text-red-400 hover:text-red-600 hover:bg-red-50 rounded-full transition-colors"
+                      className="min-h-[44px] min-w-[44px] flex items-center justify-center text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-xl transition-colors"
+                      aria-label="Supprimer le document"
                     >
                       <Trash2 className="h-4 w-4" />
                     </button>
                   </div>
                 ))}
               </div>
-            ) : null}
+            )}
 
-            
             {exercises.length > 0 && (
-              <div className="space-y-3 mt-6 bg-slate-50 border border-slate-200 p-4 rounded-2xl">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                    <Play className="h-4 w-4 text-red-600 fill-current" /> Vidéos & Exercices prescrits ({exercises.length})
-                  </h3>
-                  <button 
-                    onClick={() => setActiveTab('exercices')}
-                    className="text-xs font-bold text-red-600 hover:text-red-700 underline"
-                  >
-                    Voir dans l'espace Exercices →
-                  </button>
+              <div className="bg-white border border-slate-200/80 p-4 rounded-2xl flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <Play className="h-4 w-4 text-rose-600 fill-current shrink-0" />
+                    Exercices prescrits ({exercises.length})
+                  </p>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Consultez vos vidéos dans l'onglet Exercices.
+                  </p>
                 </div>
-                <p className="text-xs text-slate-500">
-                  Votre kiné vous a prescrit {exercises.length} exercice{exercises.length > 1 ? 's' : ''} en vidéo.
-                </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('exercices')}
+                  className="min-h-[44px] px-3.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-xs font-bold text-rose-700 shrink-0 flex items-center gap-1"
+                >
+                  Ouvrir <ChevronRight className="h-4 w-4" />
+                </button>
               </div>
             )}
-<div className="bg-white border border-slate-200 rounded-2xl p-6 text-center shadow-sm mt-4">
-              <div className="h-12 w-12 bg-mint-50 rounded-full flex items-center justify-center mx-auto mb-3">
-                <FileText className="h-6 w-6 text-mint-500" />
+
+            <div className="bg-white border border-slate-200/80 rounded-2xl p-6 text-center shadow-xs">
+              <div className="h-12 w-12 bg-mint-50 rounded-2xl flex items-center justify-center mx-auto mb-3">
+                <FileText className="h-6 w-6 text-mint-600" />
               </div>
-              <h3 className="text-lg font-bold text-slate-900 mb-2">Prescriptions & Bilans</h3>
-              <p className="text-sm text-slate-600 leading-relaxed mb-4">
-                Prenez en photo vos ordonnances ou examens médicaux pour les partager avec votre thérapeute.
+              <h3 className="text-base font-bold text-slate-900 mb-1.5">Ordonnances & Bilans</h3>
+              <p className="text-xs text-slate-600 leading-relaxed max-w-sm mx-auto">
+                Importez ou photographiez vos ordonnances, radios ou bilans médicaux pour les retrouver facilement en séance.
               </p>
             </div>
           </div>
         )}
 
+        {/* Tab Profil */}
         {activeTab === 'profil' && (
-          <div className="space-y-4">
-            <Card className="border-0 shadow-sm rounded-2xl overflow-hidden">
+          <div className="max-w-2xl mx-auto space-y-4">
+            <Card className="border border-slate-200/80 shadow-xs rounded-2xl overflow-hidden bg-white">
               <CardContent className="p-0">
-                <div className="p-6 border-b border-slate-50 flex items-center gap-4 bg-white">
-                  <div className="h-16 w-16 bg-gradient-to-br from-mint-400 to-mint-600 rounded-full flex items-center justify-center text-white text-xl font-bold shadow-inner">
+                <div className="p-5 sm:p-6 border-b border-slate-100 flex items-center gap-4">
+                  <div className="h-14 w-14 bg-emerald-600 rounded-2xl flex items-center justify-center text-white text-lg font-bold shrink-0">
                     {patient.prenom.charAt(0)}{patient.nom.charAt(0)}
                   </div>
-                  <div>
-                    <h2 className="text-xl font-bold text-slate-900">{patient.prenom} {patient.nom}</h2>
-                    <p className="text-sm text-slate-500">{patient.email}</p>
+                  <div className="min-w-0">
+                    <h2 className="text-lg font-bold text-slate-900 truncate">{patient.prenom} {patient.nom}</h2>
+                    <p className="text-xs sm:text-sm text-slate-500 truncate mt-0.5 tabular-nums">
+                      {patient.telephone || patient.email}
+                    </p>
                   </div>
                 </div>
-                
-                <div className="p-6 bg-white space-y-4">
-                  <div>
-                    <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">Coordonnées</h3>
-                    <p className="text-sm text-slate-800 flex items-center gap-2 mb-1">
-                      <Phone className="h-4 w-4 text-slate-400" /> {patient.telephone || 'Non renseigné'}
+
+                <div className="p-5 sm:p-6 space-y-5">
+                  <div className="space-y-2.5">
+                    <h3 className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Coordonnées</h3>
+                    <p className="text-sm text-slate-800 flex items-center gap-2.5 tabular-nums">
+                      <Phone className="h-4 w-4 text-slate-400 shrink-0" /> {patient.telephone || 'Non renseigné'}
                     </p>
-                    <p className="text-sm text-slate-800 flex items-center gap-2">
-                      <User className="h-4 w-4 text-slate-400" /> {patient.adresse || 'Adresse non renseignée'}
+                    <p className="text-sm text-slate-800 flex items-center gap-2.5">
+                      <User className="h-4 w-4 text-slate-400 shrink-0" /> {patient.adresse || 'Adresse non renseignée'}
                     </p>
                   </div>
-                  <hr className="border-slate-50" />
-                  <div>
-                    <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">Dossier Médical</h3>
+
+                  <hr className="border-slate-100" />
+
+                  <div className="space-y-2.5">
+                    <h3 className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Dossier Médical</h3>
                     {isClubPlayer && (
-                      <p className="text-sm text-slate-800 mb-1 flex items-center gap-2">
-                        <span className="font-medium text-slate-600">Club conventionné :</span>
-                        <span className="font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200 text-xs inline-flex items-center gap-1">
-                          <Trophy className="h-3 w-3 text-emerald-600" />
+                      <p className="text-sm text-slate-800 flex items-center gap-2">
+                        <span className="font-medium text-slate-500">Club conventionné :</span>
+                        <span className="font-bold text-emerald-700 inline-flex items-center gap-1">
+                          <Trophy className="h-4 w-4" />
                           {clubName}
                         </span>
                       </p>
                     )}
-                    <p className="text-sm text-slate-800 mb-1">
-                      <span className="font-medium text-slate-600">Pathologie :</span>{' '}
+                    <p className="text-sm text-slate-800">
+                      <span className="font-medium text-slate-500">Pathologie :</span>{' '}
                       {(() => {
                         const summary = getActivePathologySummary(patient, appointments);
                         return summary.activePathologyName !== 'Non renseigné'
@@ -2133,91 +2168,184 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                       })()}
                     </p>
                     <p className="text-sm text-slate-800">
-                      <span className="font-medium text-slate-600">Antécédents :</span> {mutuelleInfo.cleanAtcd || 'Aucun antécédent particulier'}
+                      <span className="font-medium text-slate-500">Antécédents :</span>{' '}
+                      {mutuelleInfo.cleanAtcd || 'Aucun antécédent particulier'}
                     </p>
                   </div>
                 </div>
-                <div className="p-4 bg-slate-50 border-t border-slate-100 flex gap-2">
-                  <Button onClick={() => setIsProfileModalOpen(true)} variant="outline" className="flex-1 bg-white">
+
+                <div className="p-4 bg-slate-50 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <Button
+                    onClick={() => setIsProfileModalOpen(true)}
+                    variant="outline"
+                    className="min-h-[46px] bg-white rounded-xl font-semibold text-sm"
+                  >
                     <Settings className="h-4 w-4 mr-2" />
                     Modifier mes infos
+                  </Button>
+                  <Button
+                    onClick={() => setIsPasswordModalOpen(true)}
+                    variant="outline"
+                    className="min-h-[46px] bg-white rounded-xl font-semibold text-sm"
+                  >
+                    <Key className="h-4 w-4 mr-2" />
+                    Mot de passe
                   </Button>
                 </div>
               </CardContent>
             </Card>
+
+            {/* Quick Contact & Account Actions */}
+            <div className="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-xs space-y-3">
+              <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">Assistance Cabinet</h3>
+              <div className="grid grid-cols-2 gap-2.5">
+                <a
+                  href="https://wa.me/212678646401"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[46px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors"
+                >
+                  <MessageCircle className="h-4 w-4" />
+                  WhatsApp
+                </a>
+                <a
+                  href="tel:+212678646401"
+                  className="min-h-[46px] rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Phone className="h-4 w-4" />
+                  Appeler
+                </a>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handleLogout}
+                className="w-full min-h-[46px] rounded-xl border-rose-200 text-rose-600 hover:bg-rose-50 font-semibold text-sm"
+              >
+                <LogOut className="h-4 w-4 mr-2" />
+                Se déconnecter
+              </Button>
+            </div>
           </div>
         )}
+      </main>
 
-      </div>
+      {/* Mobile Thumb-Zone Bottom Navigation Bar (4 destinations, 64px + safe-area) */}
+      <nav
+        className="fixed bottom-0 inset-x-0 z-40 lg:hidden bg-white/95 backdrop-blur-md border-t border-slate-200/80 pb-safe"
+        aria-label="Navigation mobile"
+      >
+        <div className="grid grid-cols-4 items-center h-16 max-w-lg mx-auto">
+          <button
+            type="button"
+            onClick={() => setActiveTab('accueil')}
+            className={`min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+              activeTab === 'accueil' ? 'text-emerald-600' : 'text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Home className={`h-5 w-5 ${activeTab === 'accueil' ? 'stroke-[2.4]' : ''}`} />
+            <span className="text-[11px] font-semibold tracking-tight leading-none">Accueil</span>
+          </button>
 
-      {/* Floating Contact Buttons (visible on all tabs) */}
-      <div className="fixed bottom-6 right-6 flex flex-col gap-3 z-30">
-        <a 
-          href={`https://wa.me/212678646401`} 
-          target="_blank" 
-          rel="noopener noreferrer"
-          className="h-12 w-12 bg-green-500 hover:bg-green-600 text-white rounded-full flex items-center justify-center shadow-lg transition-transform hover:scale-110"
-          title="Nous contacter sur WhatsApp"
-        >
-          <MessageCircle className="h-6 w-6" />
-        </a>
-        <a 
-          href="tel:+212678646401"
-          className="h-12 w-12 bg-slate-800 hover:bg-slate-900 text-white rounded-full flex items-center justify-center shadow-lg transition-transform hover:scale-110"
-          title="Appeler le centre"
-        >
-          <Phone className="h-5 w-5" />
-        </a>
-      </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('exercices')}
+            className={`relative min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+              activeTab === 'exercices' ? 'text-emerald-600' : 'text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <div className="relative">
+              <Play className={`h-5 w-5 ${activeTab === 'exercices' ? 'fill-emerald-600 text-emerald-600' : ''}`} />
+              {exercises.length > 0 && (
+                <span className="absolute -top-1.5 -right-2.5 h-4 min-w-4 px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                  {exercises.length}
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] font-semibold tracking-tight leading-none">Exercices</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('documents')}
+            className={`relative min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+              activeTab === 'documents' ? 'text-emerald-600' : 'text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <div className="relative">
+              <FileText className={`h-5 w-5 ${activeTab === 'documents' ? 'stroke-[2.4]' : ''}`} />
+              {localDocs.length > 0 && (
+                <span className="absolute -top-1.5 -right-2.5 h-4 min-w-4 px-1 rounded-full bg-slate-800 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                  {localDocs.length}
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] font-semibold tracking-tight leading-none">Documents</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('profil')}
+            className={`min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+              activeTab === 'profil' ? 'text-emerald-600' : 'text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <User className={`h-5 w-5 ${activeTab === 'profil' ? 'stroke-[2.4]' : ''}`} />
+            <span className="text-[11px] font-semibold tracking-tight leading-none">Profil</span>
+          </button>
+        </div>
+      </nav>
 
       {/* Modals */}
-      
+
       {/* Appointment Request Modal */}
       <Modal isOpen={isApptModalOpen} onClose={() => setIsApptModalOpen(false)} title="Demander un rendez-vous">
         <form onSubmit={handleRequestAppointment} className="space-y-4">
           {apptMessage.text && (
-            <div className={`p-3 rounded-lg text-sm ${apptMessage.type === 'success' ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-700'}`}>
+            <div className={`p-3 rounded-xl text-sm ${apptMessage.type === 'success' ? 'bg-emerald-50 text-emerald-800' : 'bg-red-50 text-red-700'}`}>
               {apptMessage.text}
             </div>
           )}
-          
-          <div className="grid grid-cols-2 gap-4">
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div className="space-y-1">
-              <label className="text-sm font-medium text-slate-700">Date souhaitée</label>
+              <label className="text-xs font-bold text-slate-700">Date souhaitée</label>
               <input
                 type="date"
                 required
                 min={getMoroccoTodayStr()}
                 value={apptDate}
                 onChange={(e) => setApptDate(e.target.value)}
-                className="w-full p-2 border border-slate-200 rounded-lg focus:ring-2 focus:ring-mint-500 focus:border-mint-500"
+                className="w-full min-h-[44px] px-3 text-base sm:text-sm border border-slate-200 rounded-xl focus:ring-2 focus:ring-mint-500 focus:border-mint-500"
               />
             </div>
             <div className="space-y-1">
-              <label className="text-sm font-medium text-slate-700">Heure souhaitée</label>
+              <label className="text-xs font-bold text-slate-700">Heure souhaitée</label>
               <input
                 type="time"
                 required
                 value={apptTime}
                 onChange={(e) => setApptTime(e.target.value)}
-                className="w-full p-2 border border-slate-200 rounded-lg focus:ring-2 focus:ring-mint-500 focus:border-mint-500"
+                className="w-full min-h-[44px] px-3 text-base sm:text-sm border border-slate-200 rounded-xl focus:ring-2 focus:ring-mint-500 focus:border-mint-500"
               />
             </div>
           </div>
 
           <div className="space-y-1">
-            <label className="text-sm font-medium text-slate-700">Motif de la consultation (optionnel)</label>
+            <label className="text-xs font-bold text-slate-700">Motif de la consultation (optionnel)</label>
             <textarea
               value={apptMotif}
               onChange={(e) => setApptMotif(e.target.value)}
               placeholder="Ex: Douleur au dos, suivi..."
-              className="w-full p-2 border border-slate-200 rounded-lg focus:ring-2 focus:ring-mint-500 focus:border-mint-500 h-24 resize-none"
+              className="w-full p-3 text-base sm:text-sm border border-slate-200 rounded-xl focus:ring-2 focus:ring-mint-500 focus:border-mint-500 h-24 resize-none"
             />
           </div>
 
-          <div className="pt-4 flex justify-end gap-3">
-            <Button type="button" variant="outline" onClick={() => setIsApptModalOpen(false)}>Annuler</Button>
-            <Button type="submit" disabled={apptLoading} className="bg-mint-600 hover:bg-mint-700 text-white">
+          <div className="pt-2 flex justify-end gap-2.5">
+            <Button type="button" variant="outline" onClick={() => setIsApptModalOpen(false)} className="min-h-[44px] rounded-xl">
+              Annuler
+            </Button>
+            <Button type="submit" disabled={apptLoading} className="min-h-[44px] bg-mint-600 hover:bg-mint-700 text-white rounded-xl font-bold">
               {apptLoading ? 'Envoi...' : 'Envoyer la demande'}
             </Button>
           </div>
@@ -2225,10 +2353,10 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
       </Modal>
 
       {/* Modal Demande de Changement / Report de RDV */}
-      <Modal 
-        isOpen={rescheduleModalOpen} 
-        onClose={() => { setRescheduleModalOpen(false); setSelectedApptToReschedule(null); }} 
-        title="Demande de report / changement de rendez-vous"
+      <Modal
+        isOpen={rescheduleModalOpen}
+        onClose={() => { setRescheduleModalOpen(false); setSelectedApptToReschedule(null); }}
+        title="Demander un report de rendez-vous"
       >
         <form onSubmit={handleRequestReschedule} className="space-y-4">
           {rescheduleMessage.text && (
@@ -2242,13 +2370,13 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
           {selectedApptToReschedule && (
             <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs">
               <p className="text-slate-500 font-medium">Séance actuelle programmée le :</p>
-              <p className="font-bold text-slate-800 text-sm mt-0.5 capitalize">
+              <p className="font-bold text-slate-800 text-sm mt-0.5 capitalize tabular-nums">
                 {parseClinicDate(selectedApptToReschedule.date_heure).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })} à {parseClinicDate(selectedApptToReschedule.date_heure).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
               </p>
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div className="space-y-1">
               <label className="text-xs font-bold text-slate-700">Nouvelle date souhaitée</label>
               <input
@@ -2257,7 +2385,7 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                 min={getMoroccoTodayStr()}
                 value={newRescheduleDate}
                 onChange={(e) => setNewRescheduleDate(e.target.value)}
-                className="w-full p-2.5 text-xs border border-slate-200 rounded-xl focus:ring-2 focus:ring-mint-500 outline-none"
+                className="w-full min-h-[44px] px-3 text-base sm:text-sm border border-slate-200 rounded-xl focus:ring-2 focus:ring-mint-500 outline-none"
               />
             </div>
             <div className="space-y-1">
@@ -2267,37 +2395,37 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                 required
                 value={newRescheduleTime}
                 onChange={(e) => setNewRescheduleTime(e.target.value)}
-                className="w-full p-2.5 text-xs border border-slate-200 rounded-xl focus:ring-2 focus:ring-mint-500 outline-none"
+                className="w-full min-h-[44px] px-3 text-base sm:text-sm border border-slate-200 rounded-xl focus:ring-2 focus:ring-mint-500 outline-none"
               />
             </div>
           </div>
 
           <div className="space-y-1">
-            <label className="text-xs font-bold text-slate-700">Précision ou motif du report (optionnel)</label>
+            <label className="text-xs font-bold text-slate-700">Précision ou motif (optionnel)</label>
             <textarea
               rows={2}
               value={rescheduleMotif}
               onChange={(e) => setRescheduleMotif(e.target.value)}
-              placeholder="Ex: Empêchement professionnel, imprévu familial..."
-              className="w-full p-2.5 text-xs border border-slate-200 rounded-xl focus:ring-2 focus:ring-mint-500 outline-none resize-none"
+              placeholder="Ex: Empêchement professionnel..."
+              className="w-full p-3 text-base sm:text-sm border border-slate-200 rounded-xl focus:ring-2 focus:ring-mint-500 outline-none resize-none"
             />
           </div>
 
-          <div className="pt-2 flex justify-end gap-2">
+          <div className="pt-2 flex justify-end gap-2.5">
             <Button
               type="button"
               variant="outline"
               onClick={() => { setRescheduleModalOpen(false); setSelectedApptToReschedule(null); }}
-              className="h-9 text-xs"
+              className="min-h-[44px] rounded-xl text-xs"
             >
               Annuler
             </Button>
             <Button
               type="submit"
               disabled={rescheduleLoading}
-              className="h-9 text-xs bg-purple-600 hover:bg-purple-700 text-white font-bold"
+              className="min-h-[44px] rounded-xl text-xs bg-purple-600 hover:bg-purple-700 text-white font-bold"
             >
-              {rescheduleLoading ? 'Transmission...' : 'Envoyer la demande au secrétariat'}
+              {rescheduleLoading ? 'Transmission...' : 'Envoyer au secrétariat'}
             </Button>
           </div>
         </form>
@@ -2307,64 +2435,68 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
       <Modal isOpen={isProfileModalOpen} onClose={() => setIsProfileModalOpen(false)} title="Modifier mon profil">
         <form onSubmit={handleUpdateProfile} className="space-y-4">
           {profileMessage.text && (
-            <div className={`p-3 rounded-lg text-sm ${profileMessage.type === 'success' ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-700'}`}>
+            <div className={`p-3 rounded-xl text-sm ${profileMessage.type === 'success' ? 'bg-emerald-50 text-emerald-800' : 'bg-red-50 text-red-700'}`}>
               {profileMessage.text}
             </div>
           )}
-          
+
           <div className="space-y-3">
             <div>
-              <label className="text-sm font-medium text-slate-700">Téléphone</label>
+              <label className="text-xs font-bold text-slate-700">Téléphone</label>
               <input
                 type="tel"
+                inputMode="tel"
                 value={profileForm.telephone}
                 onChange={(e) => setProfileForm({...profileForm, telephone: e.target.value})}
-                className="w-full p-2 mt-1 border border-slate-200 rounded-lg"
+                className="w-full min-h-[44px] px-3 mt-1 text-base sm:text-sm border border-slate-200 rounded-xl"
               />
             </div>
             <div>
-              <label className="text-sm font-medium text-slate-700">Adresse e-mail</label>
+              <label className="text-xs font-bold text-slate-700">Adresse e-mail</label>
               <input
                 type="email"
+                inputMode="email"
                 value={profileForm.email}
                 onChange={(e) => setProfileForm({...profileForm, email: e.target.value})}
-                className="w-full p-2 mt-1 border border-slate-200 rounded-lg"
+                className="w-full min-h-[44px] px-3 mt-1 text-base sm:text-sm border border-slate-200 rounded-xl"
               />
             </div>
             <div>
-              <label className="text-sm font-medium text-slate-700">Adresse postale</label>
+              <label className="text-xs font-bold text-slate-700">Adresse postale</label>
               <input
                 type="text"
                 value={profileForm.adresse}
                 onChange={(e) => setProfileForm({...profileForm, adresse: e.target.value})}
-                className="w-full p-2 mt-1 border border-slate-200 rounded-lg"
+                className="w-full min-h-[44px] px-3 mt-1 text-base sm:text-sm border border-slate-200 rounded-xl"
               />
             </div>
             <hr className="my-2 border-slate-100" />
             <div>
-              <label className="text-sm font-medium text-slate-700">Ma Pathologie principale</label>
+              <label className="text-xs font-bold text-slate-700">Ma Pathologie principale</label>
               <input
                 type="text"
                 value={profileForm.pathologie}
                 onChange={(e) => setProfileForm({...profileForm, pathologie: e.target.value})}
                 placeholder="Ex: Lombalgie chronique"
-                className="w-full p-2 mt-1 border border-slate-200 rounded-lg"
+                className="w-full min-h-[44px] px-3 mt-1 text-base sm:text-sm border border-slate-200 rounded-xl"
               />
             </div>
             <div>
-              <label className="text-sm font-medium text-slate-700">Antécédents & Remarques médicales</label>
+              <label className="text-xs font-bold text-slate-700">Antécédents & Remarques médicales</label>
               <textarea
                 value={profileForm.atcd}
                 onChange={(e) => setProfileForm({...profileForm, atcd: e.target.value})}
                 placeholder="Allergies, opérations précédentes..."
-                className="w-full p-2 mt-1 border border-slate-200 rounded-lg h-24 resize-none"
+                className="w-full p-3 mt-1 text-base sm:text-sm border border-slate-200 rounded-xl h-24 resize-none"
               />
             </div>
           </div>
 
-          <div className="pt-4 flex justify-end gap-3">
-            <Button type="button" variant="outline" onClick={() => setIsProfileModalOpen(false)}>Annuler</Button>
-            <Button type="submit" disabled={profileLoading} className="bg-mint-600 hover:bg-mint-700 text-white">
+          <div className="pt-2 flex justify-end gap-2.5">
+            <Button type="button" variant="outline" onClick={() => setIsProfileModalOpen(false)} className="min-h-[44px] rounded-xl">
+              Annuler
+            </Button>
+            <Button type="submit" disabled={profileLoading} className="min-h-[44px] rounded-xl bg-mint-600 hover:bg-mint-700 text-white font-bold">
               {profileLoading ? 'Enregistrement...' : 'Enregistrer'}
             </Button>
           </div>
@@ -2379,44 +2511,46 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
       >
         <form onSubmit={handleChangePassword} className="space-y-4">
           {isStaffPreview && (
-            <div className="p-3 rounded-lg text-xs bg-blue-50 text-blue-800 border border-blue-200">
+            <div className="p-3 rounded-xl text-xs bg-blue-50 text-blue-800 border border-blue-200">
               Mode Aperçu Cabinet : ce formulaire modifie uniquement le mot de passe du patient{' '}
               <strong>{patient?.prenom} {patient?.nom}</strong> (votre compte praticien/administrateur reste inchangé).
             </div>
           )}
           {passwordMessage.text && (
-            <div className={`p-3 rounded-lg text-sm ${passwordMessage.type === 'success' ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-700'}`}>
+            <div className={`p-3 rounded-xl text-sm ${passwordMessage.type === 'success' ? 'bg-emerald-50 text-emerald-800' : 'bg-red-50 text-red-700'}`}>
               {passwordMessage.text}
             </div>
           )}
-          
-          <div className="space-y-2">
-            <label className="text-sm font-medium text-slate-700">Nouveau mot de passe</label>
+
+          <div className="space-y-1.5">
+            <label className="text-xs font-bold text-slate-700">Nouveau mot de passe</label>
             <input
               type="password"
               required
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
-              className="w-full p-2 border border-slate-200 rounded-lg focus:ring-2 focus:ring-mint-500 focus:border-mint-500"
+              className="w-full min-h-[44px] px-3 text-base sm:text-sm border border-slate-200 rounded-xl focus:ring-2 focus:ring-mint-500 focus:border-mint-500"
               minLength={6}
             />
           </div>
-          
-          <div className="space-y-2">
-            <label className="text-sm font-medium text-slate-700">Confirmer le mot de passe</label>
+
+          <div className="space-y-1.5">
+            <label className="text-xs font-bold text-slate-700">Confirmer le mot de passe</label>
             <input
               type="password"
               required
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
-              className="w-full p-2 border border-slate-200 rounded-lg focus:ring-2 focus:ring-mint-500 focus:border-mint-500"
+              className="w-full min-h-[44px] px-3 text-base sm:text-sm border border-slate-200 rounded-xl focus:ring-2 focus:ring-mint-500 focus:border-mint-500"
               minLength={6}
             />
           </div>
-          
-          <div className="pt-4 flex justify-end gap-3">
-            <Button type="button" variant="outline" onClick={() => setIsPasswordModalOpen(false)}>Annuler</Button>
-            <Button type="submit" disabled={passwordLoading} className="bg-mint-600 hover:bg-mint-700 text-white">
+
+          <div className="pt-2 flex justify-end gap-2.5">
+            <Button type="button" variant="outline" onClick={() => setIsPasswordModalOpen(false)} className="min-h-[44px] rounded-xl">
+              Annuler
+            </Button>
+            <Button type="submit" disabled={passwordLoading} className="min-h-[44px] rounded-xl bg-mint-600 hover:bg-mint-700 text-white font-bold">
               {passwordLoading ? 'Mise à jour...' : 'Enregistrer'}
             </Button>
           </div>

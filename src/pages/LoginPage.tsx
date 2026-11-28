@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase, supabaseUrl, supabaseAnonKey, clearStoredAuthSession } from '../lib/supabaseClient';
-import { Lock, Mail, AlertCircle, CheckCircle, Eye, EyeOff, ArrowRight, LogOut } from 'lucide-react';
+import { Lock, Mail, Phone, AlertCircle, CheckCircle, Eye, EyeOff, ArrowRight, LogOut, MessageCircle } from 'lucide-react';
 import { Card, CardContent } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { PWAInstallButton } from '../components/pwa/PWAInstallButton';
@@ -32,6 +32,7 @@ import {
 export function LoginPage() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [loginKeyboardMode, setLoginKeyboardMode] = useState<'all' | 'phone'>('all');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [resetLoading, setResetLoading] = useState(false);
@@ -447,30 +448,32 @@ export function LoginPage() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col justify-center items-center p-4 font-sans">
-      <div className="w-full max-w-md">
-        <div className="text-center mb-8">
-          <div className="inline-flex items-center justify-center bg-white rounded-2xl px-5 py-3 mb-4 shadow-sm border border-slate-200/80">
+    <div className="min-h-screen bg-slate-50 flex flex-col justify-center items-center px-4 py-6 pt-safe pb-safe font-sans">
+      <div className="w-full max-w-md space-y-5">
+        <div className="text-center">
+          <div className="inline-flex items-center justify-center bg-white rounded-2xl px-5 py-3 mb-3.5 shadow-sm border border-slate-200/80">
             <img
               src="/reforme-logo.png"
               alt="ReForme Center"
-              className="h-12 w-auto object-contain"
+              className="h-11 sm:h-12 w-auto object-contain"
             />
           </div>
-          <h1 className="text-3xl font-bold text-slate-900 tracking-tight">
-            <span className="text-mint-500">Re</span>Forme Center
+          <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight">
+            <span className="text-mint-600">Re</span>Forme Center
           </h1>
-          <p className="text-slate-500 mt-2 font-medium">Connectez-vous à votre espace</p>
+          <p className="text-xs sm:text-sm text-slate-500 mt-1.5 font-medium">
+            Espace Patient · Portail Club · Équipe Cabinet
+          </p>
         </div>
 
         {existingSessionBanner && (
-          <div className="mb-4 bg-white border border-mint-200 rounded-2xl p-4 shadow-sm flex flex-col gap-3">
+          <div className="bg-white border border-emerald-200 rounded-2xl p-4 shadow-sm space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <p className="text-xs font-bold uppercase tracking-wider text-mint-700">
-                  Session déjà connectée ({existingSessionBanner.roleLabel})
+                <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                  Session active · {existingSessionBanner.roleLabel}
                 </p>
-                <p className="text-sm font-semibold text-slate-900 truncate mt-0.5">
+                <p className="text-sm font-bold text-slate-900 truncate mt-0.5 tabular-nums">
                   {existingSessionBanner.label}
                 </p>
               </div>
@@ -478,7 +481,8 @@ export function LoginPage() {
                 type="button"
                 onClick={handleDisconnectActiveBanner}
                 title="Fermer cette session"
-                className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                aria-label="Fermer cette session"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
               >
                 <LogOut className="h-4 w-4" />
               </button>
@@ -488,86 +492,126 @@ export function LoginPage() {
               onClick={() => {
                 window.location.hash = existingSessionBanner.targetHash;
               }}
-              className="w-full h-10 text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white rounded-xl gap-1.5"
+              className="w-full h-11 text-sm font-bold bg-slate-900 hover:bg-slate-800 text-white rounded-xl gap-2 active:scale-[0.99]"
             >
               Continuer vers mon espace
-              <ArrowRight className="h-3.5 w-3.5" />
+              <ArrowRight className="h-4 w-4" />
             </Button>
           </div>
         )}
 
-        <Card className="shadow-xl border-0 rounded-2xl overflow-hidden">
-          <CardContent className="p-8">
-            <form onSubmit={handleLogin} className="space-y-6">
+        <Card className="shadow-sm border border-slate-200/80 rounded-3xl overflow-hidden bg-white">
+          <CardContent className="p-5 sm:p-8">
+            <form onSubmit={handleLogin} className="space-y-5">
+              {/* Mobile keyboard mode switcher */}
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setLoginKeyboardMode('all')}
+                  className={`min-h-[40px] px-3 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                    loginKeyboardMode === 'all'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Email ou Code Club
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLoginKeyboardMode('phone')}
+                  className={`min-h-[40px] px-3 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                    loginKeyboardMode === 'phone'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Téléphone Patient
+                </button>
+              </div>
+
               {error && (
-                <div className="bg-red-50 border border-red-100 text-red-600 p-4 rounded-xl flex items-start gap-3 text-sm">
+                <div className="bg-red-50 border border-red-200 text-red-700 p-3.5 rounded-2xl flex items-start gap-2.5 text-sm">
                   <AlertCircle className="h-5 w-5 flex-shrink-0 mt-0.5" />
-                  <p className="font-medium leading-relaxed">{error}</p>
+                  <p className="font-medium leading-relaxed text-xs sm:text-sm">{error}</p>
                 </div>
               )}
 
               {infoMessage && (
-                <div className="bg-emerald-50 border border-emerald-200 text-emerald-700 p-4 rounded-xl flex items-start gap-3 text-sm">
+                <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 p-3.5 rounded-2xl flex items-start gap-2.5 text-sm">
                   <CheckCircle className="h-5 w-5 flex-shrink-0 mt-0.5" />
-                  <p className="font-medium leading-relaxed">{infoMessage}</p>
+                  <p className="font-medium leading-relaxed text-xs sm:text-sm">{infoMessage}</p>
                 </div>
               )}
 
               <div className="space-y-4">
                 <div className="space-y-1.5">
-                  <label className="text-sm font-semibold text-slate-700">
-                    Email, Téléphone ou Identifiant Club
+                  <label className="text-xs sm:text-sm font-semibold text-slate-700 block">
+                    {loginKeyboardMode === 'phone'
+                      ? 'Numéro de téléphone patient'
+                      : 'Email, Téléphone ou Identifiant Club'}
                   </label>
                   <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                      <Mail className="h-5 w-5 text-slate-400" />
+                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none">
+                      {loginKeyboardMode === 'phone' ? (
+                        <Phone className="h-5 w-5 text-slate-400" />
+                      ) : (
+                        <Mail className="h-5 w-5 text-slate-400" />
+                      )}
                     </div>
                     <input
-                      type="text"
+                      type={loginKeyboardMode === 'phone' ? 'tel' : 'text'}
+                      inputMode={loginKeyboardMode === 'phone' ? 'tel' : 'text'}
+                      autoComplete="username"
                       required
                       autoCapitalize="none"
                       autoCorrect="off"
                       spellCheck={false}
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
-                      className="block w-full pl-10 pr-3 py-2.5 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-mint-500/20 focus:border-mint-500 transition-all bg-slate-50 focus:bg-white"
-                      placeholder="Email, 06XXXXXXXX ou identifiant club"
+                      className="block w-full h-12 pl-11 pr-3 border border-slate-200 rounded-xl text-base sm:text-sm focus:ring-2 focus:ring-mint-500/20 focus:border-mint-500 transition-all bg-slate-50 focus:bg-white tabular-nums"
+                      placeholder={
+                        loginKeyboardMode === 'phone'
+                          ? '06XXXXXXXX'
+                          : 'Email, 06XXXXXXXX ou code club'
+                      }
                     />
                   </div>
                 </div>
 
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <label className="text-sm font-semibold text-slate-700">Mot de passe</label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs sm:text-sm font-semibold text-slate-700">Mot de passe</label>
                     <button
                       type="button"
                       disabled={resetLoading}
                       onClick={handleForgotPassword}
-                      className="text-xs font-medium text-mint-600 hover:text-mint-700 disabled:opacity-50"
+                      className="min-h-[36px] px-1 text-xs font-semibold text-mint-700 hover:text-mint-800 disabled:opacity-50"
                     >
                       {resetLoading ? 'Envoi...' : 'Mot de passe oublié ?'}
                     </button>
                   </div>
                   <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none">
                       <Lock className="h-5 w-5 text-slate-400" />
                     </div>
                     <input
                       type={showPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
                       required
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      className="block w-full pl-10 pr-10 py-2.5 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-mint-500/20 focus:border-mint-500 transition-all bg-slate-50 focus:bg-white"
+                      className="block w-full h-12 pl-11 pr-12 border border-slate-200 rounded-xl text-base sm:text-sm focus:ring-2 focus:ring-mint-500/20 focus:border-mint-500 transition-all bg-slate-50 focus:bg-white"
                       placeholder="••••••••"
                     />
                     <button
                       type="button"
                       tabIndex={-1}
                       onClick={() => setShowPassword((prev) => !prev)}
-                      className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-600 transition-colors"
+                      className="absolute inset-y-0 right-0 w-12 flex items-center justify-center text-slate-400 hover:text-slate-700 transition-colors"
                       title={showPassword ? 'Masquer le mot de passe' : 'Afficher le mot de passe'}
+                      aria-label={showPassword ? 'Masquer le mot de passe' : 'Afficher le mot de passe'}
                     >
-                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      {showPassword ? <EyeOff className="h-5 w-5" /> : <Eye className="h-5 w-5" />}
                     </button>
                   </div>
                 </div>
@@ -575,7 +619,7 @@ export function LoginPage() {
 
               <Button
                 type="submit"
-                className="w-full h-12 text-base font-semibold bg-mint-600 hover:bg-mint-700 text-white rounded-xl shadow-sm transition-all"
+                className="w-full h-12 text-base font-bold bg-mint-600 hover:bg-mint-700 text-white rounded-xl shadow-sm transition-all active:scale-[0.99]"
                 disabled={loading}
               >
                 {loading ? 'Connexion en cours...' : 'Se connecter'}
@@ -584,10 +628,29 @@ export function LoginPage() {
           </CardContent>
         </Card>
 
-        <PWAInstallButton variant="banner" className="mt-5" />
+        <PWAInstallButton variant="banner" />
 
-        <p className="text-center text-sm text-slate-500 mt-8">
-          © {new Date().getFullYear()} Re Forme Center. Tous droits réservés.
+        <div className="flex items-center justify-center gap-3 pt-1">
+          <a
+            href="tel:+212678646401"
+            className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-xl text-xs font-semibold text-slate-600 hover:text-slate-900 bg-white border border-slate-200 shadow-2xs transition-colors"
+          >
+            <Phone className="h-3.5 w-3.5 text-slate-500" />
+            Appeler le cabinet
+          </a>
+          <a
+            href="https://wa.me/212678646401"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-xl text-xs font-semibold text-emerald-700 hover:text-emerald-800 bg-emerald-50 border border-emerald-200 transition-colors"
+          >
+            <MessageCircle className="h-3.5 w-3.5 text-emerald-600" />
+            Aide WhatsApp
+          </a>
+        </div>
+
+        <p className="text-center text-xs text-slate-400 pt-1">
+          © {new Date().getFullYear()} Re Forme Center · Tous droits réservés.
         </p>
       </div>
     </div>
