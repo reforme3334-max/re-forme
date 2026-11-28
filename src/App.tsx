@@ -16,7 +16,7 @@ import { resolveOrBindCollaboratorSession, isPrimaryAdminEmail } from './lib/tea
 import { isPatientSyntheticEmail } from './lib/patientAuthUtils';
 import { isClubSyntheticEmail } from './lib/clubPortalUtils';
 import { SELECT_PATIENT_EVENT, SelectPatientEventDetail } from './lib/patientNavigation';
-import { Activity, Lock, Eye, EyeOff, CheckCircle, AlertCircle } from 'lucide-react';
+import { Lock, Eye, EyeOff, CheckCircle, AlertCircle } from 'lucide-react';
 import { Card, CardContent } from './components/ui/card';
 import { Button } from './components/ui/button';
 import { OfflineIndicator } from './components/pwa/OfflineIndicator';
@@ -196,8 +196,12 @@ export default function App() {
       <div className="min-h-screen bg-slate-50 flex flex-col justify-center items-center p-4 font-sans">
         <div className="w-full max-w-md">
           <div className="text-center mb-8">
-            <div className="inline-flex items-center justify-center h-16 w-16 rounded-full bg-mint-100 text-mint-600 mb-4 shadow-sm">
-              <Activity className="h-8 w-8" />
+            <div className="inline-flex items-center justify-center bg-white rounded-2xl px-5 py-3 mb-4 shadow-sm border border-slate-200/80">
+              <img
+                src="/reforme-logo.png"
+                alt="ReForme Center"
+                className="h-12 w-auto object-contain"
+              />
             </div>
             <h1 className="text-3xl font-bold text-slate-900 tracking-tight">
               <span className="text-mint-500">Re</span>Forme Center
