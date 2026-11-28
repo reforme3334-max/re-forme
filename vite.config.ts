@@ -83,6 +83,7 @@ export default defineConfig(({mode}) => {
         },
         devOptions: {
           enabled: true,
+          navigateFallbackAllowlist: [/^\/__pwa_dev_offline__$/],
         },
       }),
     ],
