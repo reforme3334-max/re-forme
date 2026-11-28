@@ -587,11 +587,13 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await import('vite');
     const viteServer = await vite.createServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        hmr: disableHmr ? false : { server: httpServer },
+        ws: disableHmr ? false : undefined,
       },
       appType: 'spa',
     });
