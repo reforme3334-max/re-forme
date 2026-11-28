@@ -17,6 +17,50 @@ export interface PatientNotificationItem {
   readAt?: string | null;
 }
 
+async function dispatchServerWebPush(params: {
+  patientId: string;
+  title: string;
+  body: string;
+  tag: string;
+  url?: string;
+}): Promise<{ sent: number; configured: boolean }> {
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (!session?.access_token) {
+      return { sent: 0, configured: false };
+    }
+
+    const response = await fetch('/api/push/send', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.access_token}`,
+      },
+      body: JSON.stringify({
+        patientId: params.patientId,
+        title: params.title,
+        body: params.body,
+        tag: params.tag,
+        url: params.url || '/#espace-patient',
+      }),
+    });
+
+    if (!response.ok) {
+      return { sent: 0, configured: false };
+    }
+
+    const result = await response.json();
+    return {
+      sent: Number(result?.sent || 0),
+      configured: Boolean(result?.configured),
+    };
+  } catch {
+    return { sent: 0, configured: false };
+  }
+}
+
 const LOCAL_NOTIFS_PREFIX = 'reforme_patient_notifs_';
 const BROWSER_NOTIF_DAY_PREFIX = 'reforme_browser_notif_day_';
 
@@ -336,7 +380,13 @@ export async function sendPatientNotification(params: {
   createdBy?: string;
   appointmentId?: string;
   appointmentDate?: string;
-}): Promise<{ success: boolean; notification?: PatientNotificationItem; error?: string }> {
+}): Promise<{
+  success: boolean;
+  notification?: PatientNotificationItem;
+  pushSent?: number;
+  pushConfigured?: boolean;
+  error?: string;
+}> {
   const newItem: PatientNotificationItem = {
     id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     type: params.type,
@@ -362,7 +412,21 @@ export async function sendPatientNotification(params: {
     if (!res.success) {
       return { success: false, error: res.error };
     }
-    return { success: true, notification: newItem };
+
+    const pushResult = await dispatchServerWebPush({
+      patientId: params.patientId,
+      title: newItem.title,
+      body: newItem.message,
+      tag: newItem.id,
+      url: '/#espace-patient',
+    });
+
+    return {
+      success: true,
+      notification: newItem,
+      pushSent: pushResult.sent,
+      pushConfigured: pushResult.configured,
+    };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Erreur lors de l’envoi' };
   }

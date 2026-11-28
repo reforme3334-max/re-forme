@@ -38,7 +38,7 @@ import {
   PatientNotificationItem,
 } from '../lib/patientNotificationsService';
 import { PWAInstallButton } from '../components/pwa/PWAInstallButton';
-import { ensurePushSubscription } from '../lib/pwaServiceWorker';
+import { ensurePushSubscription, syncExistingPushSubscription } from '../lib/pwaServiceWorker';
 
 export function PatientPortal() {
   const [patient, setPatient] = useState<any>(null);
@@ -179,6 +179,13 @@ export function PatientPortal() {
       supabase.removeChannel(channel);
     };
   }, [patient?.id]);
+
+  // Automatically sync push subscription to the backend when notifications are already permitted
+  useEffect(() => {
+    if (!patient?.id || isStaffPreview) return;
+    if (browserNotifPermission !== 'granted') return;
+    void syncExistingPushSubscription(patient.id);
+  }, [patient?.id, isStaffPreview, browserNotifPermission]);
 
   const fetchPatientData = async (silent = false) => {
     if (!silent) setLoading(true);
@@ -840,7 +847,7 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
 
   const handleEnableBrowserNotifications = async () => {
     try {
-      const { permission } = await ensurePushSubscription();
+      const { permission } = await ensurePushSubscription(patient?.id);
       setBrowserNotifPermission(permission);
       if (permission === 'granted') {
         triggerBrowserNotificationIfAllowed(

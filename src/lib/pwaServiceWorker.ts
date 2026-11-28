@@ -1,4 +1,5 @@
 import { registerSW } from 'virtual:pwa-register';
+import { supabase } from './supabaseClient';
 
 let swInitialized = false;
 
@@ -71,12 +72,70 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
-export async function ensurePushSubscription(): Promise<{
+export async function getVapidPublicKey(): Promise<{
+  publicKey: string | null;
+  serverConfigured: boolean;
+}> {
+  const envKey = (import.meta.env.VITE_VAPID_PUBLIC_KEY || '').trim();
+  try {
+    const res = await fetch('/api/push/vapid-public-key');
+    if (res.ok) {
+      const data = await res.json();
+      const serverKey = typeof data?.publicKey === 'string' ? data.publicKey.trim() : '';
+      return {
+        publicKey: envKey || serverKey || null,
+        serverConfigured: Boolean(data?.configured),
+      };
+    }
+  } catch {
+    // Offline or static preview
+  }
+  return {
+    publicKey: envKey || null,
+    serverConfigured: false,
+  };
+}
+
+async function persistSubscriptionToServer(
+  patientId: string,
+  subscription: PushSubscription
+): Promise<boolean> {
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (!session?.access_token) return false;
+
+    const res = await fetch('/api/push/subscribe', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.access_token}`,
+      },
+      body: JSON.stringify({
+        patientId,
+        subscription: subscription.toJSON(),
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function ensurePushSubscription(patientId?: string): Promise<{
   permission: NotificationPermission | 'unsupported';
   subscribed: boolean;
+  serverSynced: boolean;
+  serverConfigured: boolean;
 }> {
   if (typeof window === 'undefined' || !('Notification' in window)) {
-    return { permission: 'unsupported', subscribed: false };
+    return {
+      permission: 'unsupported',
+      subscribed: false,
+      serverSynced: false,
+      serverConfigured: false,
+    };
   }
 
   let permission = window.Notification.permission;
@@ -84,33 +143,76 @@ export async function ensurePushSubscription(): Promise<{
     permission = await window.Notification.requestPermission();
   }
   if (permission !== 'granted') {
-    return { permission, subscribed: false };
+    return {
+      permission,
+      subscribed: false,
+      serverSynced: false,
+      serverConfigured: false,
+    };
   }
+
+  let serverSynced = false;
+  let serverConfigured = false;
 
   try {
     if ('serviceWorker' in navigator && 'PushManager' in window) {
       const registration = await navigator.serviceWorker.ready;
-      const existing = await registration.pushManager.getSubscription();
-      if (existing) {
-        return { permission, subscribed: true };
-      }
-      const vapidKey = import.meta.env.VITE_VAPID_PUBLIC_KEY;
-      if (vapidKey) {
-        const sub = await registration.pushManager.subscribe({
+      let subscription = await registration.pushManager.getSubscription();
+      const vapidInfo = await getVapidPublicKey();
+      serverConfigured = vapidInfo.serverConfigured;
+
+      if (!subscription && vapidInfo.publicKey) {
+        subscription = await registration.pushManager.subscribe({
           userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(vapidKey) as BufferSource,
+          applicationServerKey: urlBase64ToUint8Array(vapidInfo.publicKey) as BufferSource,
         });
-        try {
-          localStorage.setItem('reforme_push_subscription', JSON.stringify(sub.toJSON()));
-        } catch {}
-        return { permission, subscribed: true };
       }
-      // Service Worker notifications enabled even without remote VAPID server
-      return { permission, subscribed: true };
+
+      if (subscription) {
+        try {
+          localStorage.setItem('reforme_push_subscription', JSON.stringify(subscription.toJSON()));
+        } catch {}
+
+        if (patientId) {
+          serverSynced = await persistSubscriptionToServer(patientId, subscription);
+        }
+      }
+
+      return {
+        permission,
+        subscribed: true,
+        serverSynced,
+        serverConfigured,
+      };
     }
   } catch (err) {
     console.debug('Push subscription setup notice:', err);
   }
 
-  return { permission, subscribed: true };
+  return {
+    permission,
+    subscribed: true,
+    serverSynced,
+    serverConfigured,
+  };
+}
+
+export async function syncExistingPushSubscription(patientId: string): Promise<{
+  serverSynced: boolean;
+  serverConfigured: boolean;
+}> {
+  if (
+    typeof window === 'undefined' ||
+    !('Notification' in window) ||
+    window.Notification.permission !== 'granted' ||
+    !patientId
+  ) {
+    return { serverSynced: false, serverConfigured: false };
+  }
+
+  const res = await ensurePushSubscription(patientId);
+  return {
+    serverSynced: res.serverSynced,
+    serverConfigured: res.serverConfigured,
+  };
 }
