@@ -1,7 +1,13 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { supabase } from '../lib/supabaseClient';
 import { playNotificationChime } from '../lib/audio';
-import { toClinicIsoString } from '../lib/timeUtils';
+import { toClinicIsoString, parseClinicDate } from '../lib/timeUtils';
+import { sendPatientNotification } from '../lib/patientNotificationsService';
+import {
+  showServiceWorkerNotification,
+  syncExistingStaffPushSubscription,
+  syncPatientBackgroundReminders,
+} from '../lib/pwaServiceWorker';
 
 export interface AppointmentRequest {
   id: string;
@@ -147,6 +153,14 @@ export function AppointmentNotificationsProvider({ children }: { children: React
         if (soundEnabled) {
           playNotificationChime();
         }
+        if (typeof window !== 'undefined' && 'Notification' in window && window.Notification.permission === 'granted') {
+          const title = newest.type === 'changement_rdv' ? 'Demande de report de RDV' : 'Nouvelle demande de RDV';
+          const body =
+            newest.type === 'changement_rdv'
+              ? `${newest.patient_name} souhaite reporter son RDV${newest.requested_date ? ` au ${newest.requested_date}` : ''}.`
+              : `${newest.patient_name} demande un RDV pour le ${parseClinicDate(newest.date_heure).toLocaleDateString('fr-FR')} à ${parseClinicDate(newest.date_heure).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}.`;
+          void showServiceWorkerNotification(title, body, `staff-req-${newest.id}`, '/#agenda');
+        }
       }
 
       prevCountRef.current = parsedRequests.length;
@@ -156,6 +170,10 @@ export function AppointmentNotificationsProvider({ children }: { children: React
       console.warn('Avertissement réseau dans fetchRequests:', err);
     }
   }, [soundEnabled]);
+
+  useEffect(() => {
+    void syncExistingStaffPushSubscription();
+  }, []);
 
   useEffect(() => {
     fetchRequests();
@@ -218,6 +236,51 @@ export function AppointmentNotificationsProvider({ children }: { children: React
       // Update local state immediately
       setRequests(prev => prev.filter(r => r.id !== request.id));
       prevCountRef.current = Math.max(0, prevCountRef.current - 1);
+
+      // Push notification to patient & sync background reminders (non-blocking)
+      const confirmedIso = updatePayload.date_heure || request.date_heure;
+      const confirmedDate = parseClinicDate(confirmedIso);
+      const dateStr = !isNaN(confirmedDate.getTime())
+        ? confirmedDate.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' })
+        : '';
+      const timeStr = !isNaN(confirmedDate.getTime())
+        ? confirmedDate.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
+        : '';
+
+      void sendPatientNotification({
+        patientId: request.patient_id,
+        patientTelephone: request.patient_phone,
+        type: 'rdv_reminder',
+        title: request.type === 'changement_rdv' ? 'Report de RDV validé ✓' : 'Rendez-vous confirmé ✓',
+        message: dateStr
+          ? `Votre séance au Centre ReForme est confirmée pour le ${dateStr} à ${timeStr}.`
+          : 'Votre demande de rendez-vous a été confirmée par le secrétariat.',
+        createdBy: 'Secrétariat ReForme',
+        appointmentId: request.id,
+        appointmentDate: confirmedIso,
+      });
+
+      void supabase
+        .from('appointments')
+        .select('id, date_heure, statut, notes_seance')
+        .eq('patient_id', request.patient_id)
+        .neq('statut', 'Annulé')
+        .neq('statut', 'Effectué')
+        .then(({ data: appts }) => {
+          if (appts) {
+            void syncPatientBackgroundReminders({
+              patientId: request.patient_id,
+              patientName: request.patient_name,
+              appointments: appts.map((a: any) => ({
+                id: a.id,
+                date_heure: a.date_heure,
+                statut: a.statut,
+                motif: a.notes_seance,
+              })),
+            });
+          }
+        });
+
       return true;
     } catch (err: any) {
       console.error('Erreur lors de l’approbation de la demande:', err.message);
@@ -241,6 +304,38 @@ export function AppointmentNotificationsProvider({ children }: { children: React
 
       setRequests(prev => prev.filter(r => r.id !== request.id));
       prevCountRef.current = Math.max(0, prevCountRef.current - 1);
+
+      void sendPatientNotification({
+        patientId: request.patient_id,
+        patientTelephone: request.patient_phone,
+        type: 'general',
+        title: 'Mise à jour de votre demande de RDV',
+        message: 'Le créneau demandé n’est malheureusement pas disponible. Contactez le secrétariat ou proposez un autre horaire.',
+        createdBy: 'Secrétariat ReForme',
+        appointmentId: request.id,
+      });
+
+      void supabase
+        .from('appointments')
+        .select('id, date_heure, statut, notes_seance')
+        .eq('patient_id', request.patient_id)
+        .neq('statut', 'Annulé')
+        .neq('statut', 'Effectué')
+        .then(({ data: appts }) => {
+          if (appts) {
+            void syncPatientBackgroundReminders({
+              patientId: request.patient_id,
+              patientName: request.patient_name,
+              appointments: appts.map((a: any) => ({
+                id: a.id,
+                date_heure: a.date_heure,
+                statut: a.statut,
+                motif: a.notes_seance,
+              })),
+            });
+          }
+        });
+
       return true;
     } catch (err: any) {
       console.error('Erreur lors du refus de la demande:', err.message);

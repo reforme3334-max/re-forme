@@ -6,7 +6,7 @@ self.addEventListener('push', function (event) {
     title: 'ReForme Center',
     body: 'Vous avez un nouveau rappel de suivi ou de rendez-vous.',
     url: '/#espace-patient',
-    tag: 'reforme-push',
+    tag: 'reforme-push-' + Date.now(),
   };
 
   if (event.data) {
@@ -46,6 +46,7 @@ self.addEventListener('message', function (event) {
       icon: '/pwa-192x192.png',
       badge: '/pwa-192x192.png',
       tag: tag || 'reforme-local-push',
+      renotify: true,
       vibrate: [120, 60, 120],
       data: { url: url || '/#espace-patient' },
     })
@@ -72,5 +73,22 @@ self.addEventListener('notificationclick', function (event) {
         return self.clients.openWindow(targetUrl);
       }
     })
+  );
+});
+
+self.addEventListener('pushsubscriptionchange', function (event) {
+  event.waitUntil(
+    self.registration.pushManager
+      .getSubscription()
+      .then(function (existing) {
+        if (existing) return existing;
+        if (event.oldSubscription && event.oldSubscription.options) {
+          return self.registration.pushManager.subscribe(event.oldSubscription.options);
+        }
+        return null;
+      })
+      .catch(function () {
+        return null;
+      })
   );
 });

@@ -44,8 +44,9 @@ export async function showServiceWorkerNotification(
           icon: '/pwa-192x192.png',
           badge: '/pwa-192x192.png',
           tag,
+          renotify: true,
           data: { url },
-        });
+        } as NotificationOptions & { renotify?: boolean });
         return true;
       }
     }
@@ -61,6 +62,43 @@ export async function showServiceWorkerNotification(
   }
 }
 
+export interface PushDiagnostics {
+  supported: boolean;
+  hasNotificationApi: boolean;
+  hasServiceWorker: boolean;
+  hasPushManager: boolean;
+  permission: NotificationPermission | 'unsupported';
+  isStandalone: boolean;
+}
+
+export function getPushSubscriptionDiagnostics(): PushDiagnostics {
+  if (typeof window === 'undefined') {
+    return {
+      supported: false,
+      hasNotificationApi: false,
+      hasServiceWorker: false,
+      hasPushManager: false,
+      permission: 'unsupported',
+      isStandalone: false,
+    };
+  }
+  const hasNotificationApi = 'Notification' in window;
+  const hasServiceWorker = 'serviceWorker' in navigator;
+  const hasPushManager = 'PushManager' in window;
+  const isStandalone =
+    window.matchMedia?.('(display-mode: standalone)')?.matches === true ||
+    (window.navigator as any).standalone === true;
+
+  return {
+    supported: hasNotificationApi && hasServiceWorker && hasPushManager,
+    hasNotificationApi,
+    hasServiceWorker,
+    hasPushManager,
+    permission: hasNotificationApi ? window.Notification.permission : 'unsupported',
+    isStandalone,
+  };
+}
+
 function urlBase64ToUint8Array(base64String: string): Uint8Array {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
   const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
@@ -70,6 +108,45 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
     outputArray[i] = rawData.charCodeAt(i);
   }
   return outputArray;
+}
+
+function uint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+async function getActivePushSubscription(
+  registration: ServiceWorkerRegistration,
+  publicKey: string
+): Promise<PushSubscription> {
+  const expectedKey = urlBase64ToUint8Array(publicKey);
+  let subscription = await registration.pushManager.getSubscription();
+
+  if (subscription) {
+    const currentKeyBuffer = subscription.options?.applicationServerKey;
+    if (currentKeyBuffer) {
+      const currentKey = new Uint8Array(currentKeyBuffer);
+      if (!uint8ArraysEqual(currentKey, expectedKey)) {
+        // Unsubscribe stale subscription created with a different VAPID key
+        try {
+          await subscription.unsubscribe();
+        } catch {}
+        subscription = null;
+      }
+    }
+  }
+
+  if (!subscription) {
+    subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: expectedKey as BufferSource,
+    });
+  }
+
+  return subscription;
 }
 
 export async function getVapidPublicKey(): Promise<{
@@ -83,7 +160,7 @@ export async function getVapidPublicKey(): Promise<{
       const data = await res.json();
       const serverKey = typeof data?.publicKey === 'string' ? data.publicKey.trim() : '';
       return {
-        publicKey: envKey || serverKey || null,
+        publicKey: serverKey || envKey || null,
         serverConfigured: Boolean(data?.configured),
       };
     }
@@ -99,12 +176,14 @@ export async function getVapidPublicKey(): Promise<{
 async function persistSubscriptionToServer(
   patientId: string,
   subscription: PushSubscription
-): Promise<boolean> {
+): Promise<{ ok: boolean; error?: string }> {
   try {
     const {
       data: { session },
     } = await supabase.auth.getSession();
-    if (!session?.access_token) return false;
+    if (!session?.access_token) {
+      return { ok: false, error: 'Session non authentifiée.' };
+    }
 
     const res = await fetch('/api/push/subscribe', {
       method: 'POST',
@@ -117,9 +196,15 @@ async function persistSubscriptionToServer(
         subscription: subscription.toJSON(),
       }),
     });
-    return res.ok;
-  } catch {
-    return false;
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      const errMsg = data?.error || `Erreur HTTP ${res.status}`;
+      console.warn('Patient push sync warning:', errMsg);
+      return { ok: false, error: errMsg };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Erreur réseau.' };
   }
 }
 
@@ -128,6 +213,7 @@ export async function ensurePushSubscription(patientId?: string): Promise<{
   subscribed: boolean;
   serverSynced: boolean;
   serverConfigured: boolean;
+  error?: string;
 }> {
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return {
@@ -151,49 +237,48 @@ export async function ensurePushSubscription(patientId?: string): Promise<{
     };
   }
 
+  let subscribed = false;
   let serverSynced = false;
   let serverConfigured = false;
+  let error: string | undefined;
 
   try {
     if ('serviceWorker' in navigator && 'PushManager' in window) {
       const registration = await navigator.serviceWorker.ready;
-      let subscription = await registration.pushManager.getSubscription();
       const vapidInfo = await getVapidPublicKey();
       serverConfigured = vapidInfo.serverConfigured;
 
-      if (!subscription && vapidInfo.publicKey) {
-        subscription = await registration.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(vapidInfo.publicKey) as BufferSource,
-        });
+      let subscription: PushSubscription | null = null;
+      if (vapidInfo.publicKey) {
+        subscription = await getActivePushSubscription(registration, vapidInfo.publicKey);
+      } else {
+        subscription = await registration.pushManager.getSubscription();
       }
 
       if (subscription) {
+        subscribed = true;
         try {
           localStorage.setItem('reforme_push_subscription', JSON.stringify(subscription.toJSON()));
         } catch {}
 
         if (patientId) {
-          serverSynced = await persistSubscriptionToServer(patientId, subscription);
+          const syncRes = await persistSubscriptionToServer(patientId, subscription);
+          serverSynced = syncRes.ok;
+          if (!syncRes.ok) error = syncRes.error;
         }
       }
-
-      return {
-        permission,
-        subscribed: true,
-        serverSynced,
-        serverConfigured,
-      };
     }
-  } catch (err) {
+  } catch (err: any) {
+    error = err?.message;
     console.debug('Push subscription setup notice:', err);
   }
 
   return {
     permission,
-    subscribed: true,
+    subscribed,
     serverSynced,
     serverConfigured,
+    error,
   };
 }
 
@@ -215,6 +300,252 @@ export async function syncExistingPushSubscription(patientId: string): Promise<{
     serverSynced: res.serverSynced,
     serverConfigured: res.serverConfigured,
   };
+}
+
+export async function getStaffPushStatus(): Promise<{
+  configured: boolean;
+  subscriptionCount: number;
+}> {
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (!session?.access_token) {
+      return { configured: false, subscriptionCount: 0 };
+    }
+    const res = await fetch('/api/push/staff/status', {
+      headers: {
+        Authorization: `Bearer ${session.access_token}`,
+      },
+    });
+    if (!res.ok) return { configured: false, subscriptionCount: 0 };
+    const data = await res.json();
+    return {
+      configured: Boolean(data?.configured),
+      subscriptionCount: Number(data?.subscriptionCount || 0),
+    };
+  } catch {
+    return { configured: false, subscriptionCount: 0 };
+  }
+}
+
+export async function ensureStaffPushSubscription(): Promise<{
+  permission: NotificationPermission | 'unsupported';
+  subscribed: boolean;
+  serverSynced: boolean;
+  serverConfigured: boolean;
+  subscriptionCount: number;
+  error?: string;
+}> {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return {
+      permission: 'unsupported',
+      subscribed: false,
+      serverSynced: false,
+      serverConfigured: false,
+      subscriptionCount: 0,
+    };
+  }
+
+  let permission = window.Notification.permission;
+  if (permission === 'default') {
+    permission = await window.Notification.requestPermission();
+  }
+  if (permission !== 'granted') {
+    return {
+      permission,
+      subscribed: false,
+      serverSynced: false,
+      serverConfigured: false,
+      subscriptionCount: 0,
+    };
+  }
+
+  let subscribed = false;
+  let serverSynced = false;
+  let serverConfigured = false;
+  let subscriptionCount = 0;
+  let error: string | undefined;
+
+  try {
+    if ('serviceWorker' in navigator && 'PushManager' in window) {
+      const registration = await navigator.serviceWorker.ready;
+      const vapidInfo = await getVapidPublicKey();
+      serverConfigured = vapidInfo.serverConfigured;
+
+      const subscription = vapidInfo.publicKey
+        ? await getActivePushSubscription(registration, vapidInfo.publicKey)
+        : await registration.pushManager.getSubscription();
+
+      if (subscription) {
+        subscribed = true;
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+        if (session?.access_token) {
+          const res = await fetch('/api/push/staff/subscribe', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${session.access_token}`,
+            },
+            body: JSON.stringify({ subscription: subscription.toJSON() }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok) {
+            serverSynced = true;
+            subscriptionCount = Number(data?.subscriptionCount || 1);
+          } else {
+            error = data?.error || `Erreur HTTP ${res.status}`;
+          }
+        } else {
+          error = 'Session non authentifiée.';
+        }
+      }
+    }
+  } catch (err: any) {
+    error = err?.message;
+    console.debug('Staff push setup notice:', err);
+  }
+
+  return {
+    permission,
+    subscribed,
+    serverSynced,
+    serverConfigured,
+    subscriptionCount,
+    error,
+  };
+}
+
+export async function syncExistingStaffPushSubscription(): Promise<{
+  serverSynced: boolean;
+  serverConfigured: boolean;
+}> {
+  if (
+    typeof window === 'undefined' ||
+    !('Notification' in window) ||
+    window.Notification.permission !== 'granted'
+  ) {
+    return { serverSynced: false, serverConfigured: false };
+  }
+
+  const res = await ensureStaffPushSubscription();
+  return {
+    serverSynced: res.serverSynced,
+    serverConfigured: res.serverConfigured,
+  };
+}
+
+export async function notifyStaffViaPush(params: {
+  alertType: 'rdv_request' | 'reschedule_request' | 'eva_alert';
+  title: string;
+  body: string;
+  url?: string;
+  tag?: string;
+}): Promise<ServerPushSendResult> {
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (!session?.access_token) {
+      return {
+        ok: false,
+        configured: false,
+        sent: 0,
+        failed: 0,
+        pruned: 0,
+        error: 'Session non authentifiée.',
+      };
+    }
+
+    const res = await fetch('/api/push/staff/notify', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.access_token}`,
+      },
+      body: JSON.stringify({
+        alertType: params.alertType,
+        title: params.title,
+        body: params.body,
+        url: params.url || '/#agenda',
+        tag: params.tag || `staff-${params.alertType}-${Date.now()}`,
+      }),
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        configured: Boolean(data?.configured),
+        sent: 0,
+        failed: 0,
+        pruned: 0,
+        error: data?.error || `Erreur HTTP ${res.status}`,
+      };
+    }
+
+    return {
+      ok: true,
+      configured: Boolean(data?.configured),
+      sent: Number(data?.sent || 0),
+      failed: Number(data?.failed || 0),
+      pruned: Number(data?.pruned || 0),
+      reason: data?.reason,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      configured: false,
+      sent: 0,
+      failed: 0,
+      pruned: 0,
+      error: err?.message || 'Erreur réseau.',
+    };
+  }
+}
+
+export interface BackgroundReminderSyncItem {
+  patientId: string;
+  patientName?: string;
+  evaLoggedDate?: string;
+  appointments: Array<{
+    id: string;
+    date_heure: string;
+    statut: string;
+    motif?: string;
+  }>;
+}
+
+export async function syncPatientBackgroundReminders(
+  item: BackgroundReminderSyncItem
+): Promise<boolean> {
+  return syncPatientsBatchBackgroundReminders([item]);
+}
+
+export async function syncPatientsBatchBackgroundReminders(
+  items: BackgroundReminderSyncItem[]
+): Promise<boolean> {
+  if (!items || items.length === 0) return false;
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (!session?.access_token) return false;
+
+    const res = await fetch('/api/push/sync-reminders', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.access_token}`,
+      },
+      body: JSON.stringify({ items }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 export interface ServerPushSendResult {

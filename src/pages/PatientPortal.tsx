@@ -38,7 +38,13 @@ import {
   PatientNotificationItem,
 } from '../lib/patientNotificationsService';
 import { PWAInstallButton } from '../components/pwa/PWAInstallButton';
-import { ensurePushSubscription, syncExistingPushSubscription } from '../lib/pwaServiceWorker';
+import {
+  ensurePushSubscription,
+  syncExistingPushSubscription,
+  notifyStaffViaPush,
+  syncPatientBackgroundReminders,
+  getPushSubscriptionDiagnostics,
+} from '../lib/pwaServiceWorker';
 
 export function PatientPortal() {
   const [patient, setPatient] = useState<any>(null);
@@ -121,6 +127,10 @@ export function PatientPortal() {
     }
     return 'unsupported';
   });
+  const [pushServerSynced, setPushServerSynced] = useState(false);
+  const [pushActivating, setPushActivating] = useState(false);
+  const [pushFeedback, setPushFeedback] = useState('');
+  const [pushDiag] = useState(() => getPushSubscriptionDiagnostics());
   const evaSectionRef = React.useRef<HTMLElement>(null);
   const notifDropdownRef = React.useRef<HTMLDivElement>(null);
 
@@ -184,8 +194,75 @@ export function PatientPortal() {
   useEffect(() => {
     if (!patient?.id || isStaffPreview) return;
     if (browserNotifPermission !== 'granted') return;
-    void syncExistingPushSubscription(patient.id);
+    void syncExistingPushSubscription(patient.id).then((res) => {
+      setPushServerSynced(Boolean(res.serverSynced));
+    });
   }, [patient?.id, isStaffPreview, browserNotifPermission]);
+
+  // Trigger native browser notification (once per day) inside useEffect instead of render
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      browserNotifPermission !== 'granted' ||
+      isStaffPreview ||
+      !patient?.id
+    ) {
+      return;
+    }
+
+    const nowTime = getMoroccoNow();
+    const dayStr = getMoroccoTodayStr();
+    const todayStart = new Date(nowTime.getFullYear(), nowTime.getMonth(), nowTime.getDate());
+
+    const nextUpcoming = appointments
+      .filter(
+        (a) =>
+          parseClinicDate(a.date_heure) > nowTime &&
+          a.statut !== 'Annulé' &&
+          a.statut !== 'En attente' &&
+          !a.notes_seance?.includes('[DEMANDE')
+      )
+      .sort((a, b) => parseClinicDate(a.date_heure).getTime() - parseClinicDate(b.date_heure).getTime())[0];
+
+    if (nextUpcoming) {
+      const apptDateObj = parseClinicDate(nextUpcoming.date_heure);
+      const apptStart = new Date(apptDateObj.getFullYear(), apptDateObj.getMonth(), apptDateObj.getDate());
+      const diffDays = Math.round((apptStart.getTime() - todayStart.getTime()) / (1000 * 60 * 60 * 24));
+      if (diffDays <= 1) {
+        const timeLabel = apptDateObj.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+        const fullDateLabel = apptDateObj.toLocaleDateString('fr-FR', {
+          weekday: 'long',
+          day: 'numeric',
+          month: 'long',
+        });
+        const badgeLabel = diffDays === 0 ? `Aujourd'hui à ${timeLabel}` : `Demain à ${timeLabel}`;
+        triggerBrowserNotificationIfAllowed(
+          `Rappel RDV — ${badgeLabel}`,
+          `Séance au Centre ReForme le ${fullDateLabel} à ${timeLabel}.`,
+          `rdv_${patient.id}_${nextUpcoming.id}_${dayStr}`
+        );
+      }
+    }
+
+    const loggedToday = painLogs.some((p) => extractPainDayKey(p.date) === dayStr);
+    if (!loggedToday) {
+      triggerBrowserNotificationIfAllowed(
+        'Suivi douleur EVA du jour',
+        'Prenez 10 secondes pour noter votre niveau de douleur (1 à 10) sur votre Espace Patient.',
+        `eva_${patient.id}_${dayStr}`
+      );
+    }
+
+    const unreadClinic = clinicNotifications.filter((n) => !n.readAt);
+    if (unreadClinic.length > 0) {
+      const latestUnread = unreadClinic[0];
+      triggerBrowserNotificationIfAllowed(
+        latestUnread.title,
+        latestUnread.message,
+        `clinic_${latestUnread.id}`
+      );
+    }
+  }, [patient?.id, appointments, painLogs, clinicNotifications, browserNotifPermission, isStaffPreview]);
 
   const fetchPatientData = async (silent = false) => {
     if (!silent) setLoading(true);
@@ -422,6 +499,28 @@ export function PatientPortal() {
 
       if (bills) setBillings(sanitizeBillings(bills, loadedAppts));
 
+      // Sync patient's upcoming appointments & EVA status with backend background scheduler
+      try {
+        const dayStr = getMoroccoTodayStr();
+        const loadedLogs = parsePainLogsFromPatient(samePersonRows, patientData.id);
+        const loggedEvaToday = loadedLogs.some((p) => extractPainDayKey(p.date) === dayStr);
+        void syncPatientBackgroundReminders({
+          patientId: patientData.id,
+          patientName: `${patientData.prenom || ''} ${patientData.nom || ''}`.trim() || 'Patient',
+          evaLoggedDate: loggedEvaToday ? dayStr : undefined,
+          appointments: loadedAppts
+            .filter((a: any) => a.statut !== 'Annulé' && a.statut !== 'Effectué')
+            .map((a: any) => ({
+              id: a.id,
+              date_heure: a.date_heure,
+              statut: a.statut,
+              motif: a.notes_seance,
+            })),
+        });
+      } catch {
+        // Non-blocking sync
+      }
+
     } catch (err) {
       console.error(err);
       setError('Erreur lors du chargement des données.');
@@ -505,6 +604,33 @@ export function PatientPortal() {
       } else {
         setPainSuccessMsg("Votre niveau de douleur a été enregistré et synchronisé en direct avec le cabinet !");
       }
+
+      // Sync EVA completion so evening background push reminder stops for today
+      void syncPatientBackgroundReminders({
+        patientId: patient.id,
+        patientName: `${patient.prenom || ''} ${patient.nom || ''}`.trim() || 'Patient',
+        evaLoggedDate: todayStr,
+        appointments: appointments
+          .filter((a: any) => a.statut !== 'Annulé' && a.statut !== 'Effectué')
+          .map((a: any) => ({
+            id: a.id,
+            date_heure: a.date_heure,
+            statut: a.statut,
+            motif: a.notes_seance,
+          })),
+      });
+
+      // Alert clinic staff immediately via Web Push if patient reports intense pain (>= 7)
+      if (!isStaffPreview && painLevel >= 7) {
+        void notifyStaffViaPush({
+          alertType: 'eva_alert',
+          title: `Alerte douleur EVA ${painLevel}/10`,
+          body: `${patient.prenom} ${patient.nom} vient de déclarer une douleur à ${painLevel}/10${painNote.trim() ? ` (${painNote.trim()})` : ''}.`,
+          url: '/#patients',
+          tag: `eva-alert-${patient.id}-${todayStr}`,
+        });
+      }
+
       setTimeout(() => setPainSuccessMsg(''), 4500);
     } catch (err: any) {
       console.error('Erreur sauvegarde douleur:', err);
@@ -595,12 +721,20 @@ export function PatientPortal() {
         notes_seance: `[DEMANDE_RDV] Motif: ${apptMotif || 'Séance de kinésithérapie'}`
       });
       if (error) throw error;
-      
+
+      // Send immediate Web Push to clinic staff devices even if dashboard is closed
+      void notifyStaffViaPush({
+        alertType: 'rdv_request',
+        title: 'Nouvelle demande de RDV',
+        body: `${patient.prenom} ${patient.nom} souhaite un rendez-vous le ${apptDate} à ${apptTime}${apptMotif ? ` (${apptMotif})` : ''}.`,
+        url: '/#agenda',
+      });
+
       setApptMessage({ type: 'success', text: 'Demande envoyée ! Le secrétariat a été notifié et va valider votre créneau.' });
       setApptDate('');
       setApptTime('');
       setApptMotif('');
-      fetchPatientData();
+      fetchPatientData(true);
       setTimeout(() => {
         setIsApptModalOpen(false);
         setApptMessage({ type: '', text: '' });
@@ -637,11 +771,19 @@ export function PatientPortal() {
 
       if (error) throw error;
 
+      // Send immediate Web Push to clinic staff devices even if dashboard is closed
+      void notifyStaffViaPush({
+        alertType: 'reschedule_request',
+        title: 'Demande de report de RDV',
+        body: `${patient.prenom} ${patient.nom} souhaite reporter sa séance au ${newRescheduleDate} à ${newRescheduleTime}.`,
+        url: '/#agenda',
+      });
+
       setRescheduleMessage({ 
         type: 'success', 
         text: 'Votre demande de changement a été notifiée au secrétariat avec succès ! Vous recevrez une confirmation.' 
       });
-      fetchPatientData();
+      fetchPatientData(true);
       setTimeout(() => {
         setRescheduleModalOpen(false);
         setSelectedApptToReschedule(null);
@@ -846,48 +988,32 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
   };
 
   const handleEnableBrowserNotifications = async () => {
+    setPushActivating(true);
+    setPushFeedback('');
     try {
-      const { permission } = await ensurePushSubscription(patient?.id);
-      setBrowserNotifPermission(permission);
-      if (permission === 'granted') {
+      const res = await ensurePushSubscription(patient?.id);
+      setBrowserNotifPermission(res.permission);
+      setPushServerSynced(Boolean(res.serverSynced));
+
+      if (res.permission === 'granted' && res.serverSynced) {
         triggerBrowserNotificationIfAllowed(
           'ReForme Center — Alertes activées',
-          'Vous recevrez désormais vos rappels de rendez-vous et de suivi EVA.',
+          'Vous recevrez vos rappels de rendez-vous et EVA même lorsque l’application est fermée.',
           `welcome_${patient.id}_${todayStr}`
         );
+      } else if (res.permission === 'denied') {
+        setPushFeedback('Les notifications sont bloquées dans les paramètres de votre navigateur.');
+      } else if (res.permission === 'granted' && !res.serverSynced) {
+        setPushFeedback(
+          res.error || "Permission accordée, mais la synchronisation serveur a échoué. Réessayez."
+        );
       }
-    } catch {}
+    } catch {
+      setPushFeedback("Impossible d'activer les notifications sur ce navigateur.");
+    } finally {
+      setPushActivating(false);
+    }
   };
-
-  // Trigger native browser notification (once per day) when permission is granted
-  if (
-    typeof window !== 'undefined' &&
-    browserNotifPermission === 'granted' &&
-    !isStaffPreview
-  ) {
-    if (nextApptMeta && nextApptMeta.diffDays <= 1) {
-      triggerBrowserNotificationIfAllowed(
-        `Rappel RDV — ${nextApptMeta.badgeLabel}`,
-        `Séance au Centre ReForme le ${nextApptMeta.fullDateLabel} à ${nextApptMeta.timeLabel}.`,
-        `rdv_${patient.id}_${nextAppointment.id}_${todayStr}`
-      );
-    }
-    if (!hasLoggedEvaToday) {
-      triggerBrowserNotificationIfAllowed(
-        'Suivi douleur EVA du jour',
-        'Prenez 10 secondes pour noter votre niveau de douleur (1 à 10) sur votre Espace Patient.',
-        `eva_${patient.id}_${todayStr}`
-      );
-    }
-    if (unreadClinicNotifs.length > 0) {
-      const latestUnread = unreadClinicNotifs[0];
-      triggerBrowserNotificationIfAllowed(
-        latestUnread.title,
-        latestUnread.message,
-        `clinic_${latestUnread.id}`
-      );
-    }
-  }
 
   return (
     <div className="min-h-screen bg-slate-50 pb-24 lg:pb-12 font-sans">
@@ -1040,19 +1166,26 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                   </div>
 
                   <div className="max-h-[65vh] overflow-y-auto divide-y divide-slate-100 p-2.5 space-y-2">
-                    {browserNotifPermission === 'default' && (
+                    {!isStaffPreview && pushDiag.supported && (!pushServerSynced || browserNotifPermission !== 'granted') && (
                       <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-between gap-2">
                         <div className="text-xs text-indigo-950 leading-snug">
-                          <p className="font-bold">Activer les alertes push</p>
-                          <p className="text-[11px] text-indigo-700 mt-0.5">Recevez vos rappels RDV et EVA.</p>
+                          <p className="font-bold">Alertes même app fermée</p>
+                          <p className="text-[11px] text-indigo-700 mt-0.5">
+                            {browserNotifPermission === 'denied'
+                              ? 'Autorisez les notifications dans les réglages de votre navigateur.'
+                              : 'Recevez vos rappels RDV et EVA sans ouvrir ReForme.'}
+                          </p>
                         </div>
-                        <button
-                          type="button"
-                          onClick={handleEnableBrowserNotifications}
-                          className="min-h-[40px] px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shrink-0"
-                        >
-                          Activer
-                        </button>
+                        {browserNotifPermission !== 'denied' && (
+                          <button
+                            type="button"
+                            disabled={pushActivating}
+                            onClick={handleEnableBrowserNotifications}
+                            className="min-h-[40px] px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shrink-0"
+                          >
+                            {pushActivating ? 'Activation...' : 'Activer'}
+                          </button>
+                        )}
                       </div>
                     )}
 
@@ -1198,6 +1331,41 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
             {/* Primary Column (Next Appointment, Quick Action, Alerts, EVA Tracker) */}
             <div className="lg:col-span-7 space-y-4">
+              {/* Background Push Activation Card */}
+              {!isStaffPreview && pushDiag.supported && (!pushServerSynced || browserNotifPermission !== 'granted') && (
+                <div className="bg-indigo-50/90 border border-indigo-200 rounded-2xl p-4 shadow-xs flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <div className="h-10 w-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                      <BellRing className="h-5 w-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-indigo-950">
+                        Recevez vos notifications même l&apos;app fermée
+                      </p>
+                      <p className="text-xs text-indigo-800/85 mt-0.5 leading-relaxed">
+                        {browserNotifPermission === 'denied'
+                          ? 'Les notifications sont bloquées sur ce navigateur. Autorisez-les dans les paramètres du site pour recevoir vos rappels RDV et EVA.'
+                          : 'Activez les alertes push pour recevoir vos rappels de séance (J-1 / 2h avant) et messages du cabinet sur votre téléphone même lorsque ReForme est fermé.'}
+                      </p>
+                      {pushFeedback && (
+                        <p className="text-xs font-semibold text-rose-700 mt-1">{pushFeedback}</p>
+                      )}
+                    </div>
+                  </div>
+                  {browserNotifPermission !== 'denied' && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={pushActivating}
+                      onClick={handleEnableBrowserNotifications}
+                      className="min-h-[42px] px-3.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shrink-0"
+                    >
+                      {pushActivating ? 'Activation...' : 'Activer'}
+                    </Button>
+                  )}
+                </div>
+              )}
+
               {/* Next Appointment Hero Card */}
               {nextAppointment && nextApptMeta ? (
                 <section

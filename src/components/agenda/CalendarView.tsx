@@ -26,11 +26,13 @@ import {
   sendPatientNotification,
   buildRdvWhatsAppUrl,
 } from '@/lib/patientNotificationsService';
+import { syncPatientBackgroundReminders } from '@/lib/pwaServiceWorker';
 
 interface Patient {
   id: string;
   nom: string;
   prenom: string;
+  telephone?: string;
   pathologie?: string;
   nombre_seances?: number;
   notes_antecedents?: any;
@@ -323,11 +325,37 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
   const fetchPatients = async () => {
     const { data, error } = await supabase
       .from('patients')
-      .select('id, nom, prenom, pathologie, nombre_seances, notes_antecedents, created_at')
+      .select('id, nom, prenom, telephone, pathologie, nombre_seances, notes_antecedents, created_at')
       .order('nom');
 
     if (!error && data) {
       setPatients(data);
+    }
+  };
+
+  const syncPatientAgendaReminders = async (patientId: string, patientName?: string) => {
+    try {
+      const { data: appts } = await supabase
+        .from('appointments')
+        .select('id, date_heure, statut, notes_seance')
+        .eq('patient_id', patientId)
+        .neq('statut', 'Annulé')
+        .neq('statut', 'Effectué');
+
+      if (appts) {
+        await syncPatientBackgroundReminders({
+          patientId,
+          patientName,
+          appointments: appts.map((a: any) => ({
+            id: a.id,
+            date_heure: a.date_heure,
+            statut: a.statut,
+            motif: a.notes_seance,
+          })),
+        });
+      }
+    } catch {
+      // Non-blocking background reminder sync
     }
   };
 
@@ -409,6 +437,31 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
 
     setLoading(false);
     if (!error) {
+      const savedPatient = patients.find((p) => p.id === selectedPatient);
+      const apptDateObj = parseClinicDate(isoDateHeure);
+      const dateStr = !isNaN(apptDateObj.getTime())
+        ? apptDateObj.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' })
+        : '';
+      const timeStr = !isNaN(apptDateObj.getTime())
+        ? apptDateObj.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
+        : newAppointmentTime;
+
+      void sendPatientNotification({
+        patientId: selectedPatient,
+        patientTelephone: savedPatient?.telephone,
+        type: 'rdv_reminder',
+        title: 'Nouveau rendez-vous programmé',
+        message: dateStr
+          ? `Votre séance (${newAppointmentMotif || 'Suivi'}) est programmée le ${dateStr} à ${timeStr}.`
+          : `Votre séance (${newAppointmentMotif || 'Suivi'}) a été programmée.`,
+        createdBy: 'Centre ReForme',
+        appointmentDate: isoDateHeure,
+      });
+      void syncPatientAgendaReminders(
+        selectedPatient,
+        savedPatient ? `${savedPatient.prenom} ${savedPatient.nom}`.trim() : undefined
+      );
+
       setIsModalOpen(false);
       setSelectedPatient('');
       setNewAppointmentPathologyId('');
@@ -447,6 +500,29 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
 
     setLoading(false);
     if (!error) {
+      const updatedDateObj = parseClinicDate(isoDateTime);
+      const dateStr = !isNaN(updatedDateObj.getTime())
+        ? updatedDateObj.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' })
+        : editDate;
+      const timeStr = !isNaN(updatedDateObj.getTime())
+        ? updatedDateObj.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
+        : editTime;
+      const patName = selectedAppointment.patients
+        ? `${selectedAppointment.patients.prenom} ${selectedAppointment.patients.nom}`.trim()
+        : undefined;
+
+      void sendPatientNotification({
+        patientId: selectedAppointment.patient_id,
+        patientTelephone: selectedAppointment.patients?.telephone,
+        type: 'rdv_reminder',
+        title: 'Rendez-vous mis à jour',
+        message: `Votre séance au Centre ReForme est désormais prévue le ${dateStr} à ${timeStr}.`,
+        createdBy: 'Centre ReForme',
+        appointmentId: selectedAppointment.id,
+        appointmentDate: isoDateTime,
+      });
+      void syncPatientAgendaReminders(selectedAppointment.patient_id, patName);
+
       setIsBillingModalOpen(false);
       fetchAppointments();
     } else {
@@ -468,6 +544,30 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
 
     setLoading(false);
     if (!error) {
+      const cancelDateObj = parseClinicDate(selectedAppointment.date_heure);
+      const dateStr = !isNaN(cancelDateObj.getTime())
+        ? cancelDateObj.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' })
+        : '';
+      const timeStr = !isNaN(cancelDateObj.getTime())
+        ? cancelDateObj.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
+        : '';
+      const patName = selectedAppointment.patients
+        ? `${selectedAppointment.patients.prenom} ${selectedAppointment.patients.nom}`.trim()
+        : undefined;
+
+      void sendPatientNotification({
+        patientId: selectedAppointment.patient_id,
+        patientTelephone: selectedAppointment.patients?.telephone,
+        type: 'general',
+        title: 'Séance annulée',
+        message: dateStr
+          ? `Votre rendez-vous du ${dateStr} à ${timeStr} a été annulé par le cabinet.`
+          : 'Votre rendez-vous a été annulé par le cabinet.',
+        createdBy: 'Centre ReForme',
+        appointmentId: selectedAppointment.id,
+      });
+      void syncPatientAgendaReminders(selectedAppointment.patient_id, patName);
+
       setIsBillingModalOpen(false);
       fetchAppointments();
     } else {
@@ -507,6 +607,32 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
 
       const { error } = await supabase.from('appointments').update(updatePayload).eq('id', selectedAppointment.id);
       if (error) throw error;
+
+      const validatedIso = updatePayload.date_heure || selectedAppointment.date_heure;
+      const validatedDateObj = parseClinicDate(validatedIso);
+      const dateStr = !isNaN(validatedDateObj.getTime())
+        ? validatedDateObj.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' })
+        : '';
+      const timeStr = !isNaN(validatedDateObj.getTime())
+        ? validatedDateObj.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
+        : '';
+      const patName = selectedAppointment.patients
+        ? `${selectedAppointment.patients.prenom} ${selectedAppointment.patients.nom}`.trim()
+        : undefined;
+
+      void sendPatientNotification({
+        patientId: selectedAppointment.patient_id,
+        patientTelephone: selectedAppointment.patients?.telephone,
+        type: 'rdv_reminder',
+        title: isReport ? 'Report de RDV validé ✓' : 'Rendez-vous confirmé ✓',
+        message: dateStr
+          ? `Votre séance au Centre ReForme est confirmée pour le ${dateStr} à ${timeStr}.`
+          : 'Votre demande de rendez-vous a été confirmée par le cabinet.',
+        createdBy: 'Centre ReForme',
+        appointmentId: selectedAppointment.id,
+        appointmentDate: validatedIso,
+      });
+      void syncPatientAgendaReminders(selectedAppointment.patient_id, patName);
 
       await fetchAppointments();
       setIsBillingModalOpen(false);

@@ -37,6 +37,10 @@ import {
   buildRdvWhatsAppUrl,
 } from '../lib/patientNotificationsService';
 import { PushTestUtilityCard } from '../components/pwa/PushTestUtilityCard';
+import {
+  syncPatientsBatchBackgroundReminders,
+  BackgroundReminderSyncItem,
+} from '../lib/pwaServiceWorker';
 
 // Components
 const StatCard = ({ title, value, icon: Icon, description, colorClass = "text-indigo-600", bgClass = "bg-indigo-50", trend, trendType = "positive" }: any) => {
@@ -139,6 +143,50 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
         treatments: treatments || [],
         therapists: therapists || []
       });
+
+      // Non-blocking background push reminder schedule sync for patients with upcoming RDVs or push subs
+      try {
+        const nowMs = Date.now();
+        const horizonMs = nowMs + 14 * 24 * 60 * 60 * 1000;
+        const todayStr = getMoroccoTodayStr();
+        const apptsByPatient = new Map<string, any[]>();
+        for (const app of appointments || []) {
+          if (!app?.patient_id || app.statut === 'Annulé' || app.statut === 'Effectué') continue;
+          const tMs = new Date(app.date_heure).getTime();
+          if (isNaN(tMs) || tMs < nowMs - 2 * 60 * 60 * 1000 || tMs > horizonMs) continue;
+          const list = apptsByPatient.get(app.patient_id) || [];
+          list.push(app);
+          apptsByPatient.set(app.patient_id, list);
+        }
+
+        const itemsToSync: BackgroundReminderSyncItem[] = [];
+        for (const pat of patients || []) {
+          const upcomingForPat = apptsByPatient.get(pat.id) || [];
+          const hasPushMeta =
+            typeof pat.notes_antecedents === 'string' && pat.notes_antecedents.includes('pushSubscriptions');
+          if (upcomingForPat.length === 0 && !hasPushMeta) continue;
+
+          const logs = parsePainLogsFromPatient(pat, pat.id);
+          const evaToday = logs.some((l) => extractPainDayKey(l.date) === todayStr);
+          itemsToSync.push({
+            patientId: pat.id,
+            patientName: `${pat.prenom || ''} ${pat.nom || ''}`.trim() || 'Patient',
+            evaLoggedDate: evaToday ? todayStr : undefined,
+            appointments: upcomingForPat.map((a: any) => ({
+              id: a.id,
+              date_heure: a.date_heure,
+              statut: a.statut,
+              motif: a.notes_seance,
+            })),
+          });
+          if (itemsToSync.length >= 150) break;
+        }
+        if (itemsToSync.length > 0) {
+          void syncPatientsBatchBackgroundReminders(itemsToSync);
+        }
+      } catch {
+        // Non-blocking sync
+      }
     } catch (err) {
       console.error('Unexpected error in fetchData:', err);
     } finally {

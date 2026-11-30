@@ -13,12 +13,20 @@ import {
   ArrowRight, 
   AlertCircle,
   ExternalLink,
-  ChevronRight
+  ChevronRight,
+  BellRing,
+  CheckCircle2
 } from 'lucide-react';
 import { useAppointmentNotifications, AppointmentRequest } from '../../contexts/AppointmentNotificationsContext';
 import { Button } from '../ui/button';
 import { PatientNameLink } from '../patients/PatientNameLink';
 import { parseClinicDate, formatUtcToMoroccoTime } from '../../lib/timeUtils';
+import {
+  ensureStaffPushSubscription,
+  getStaffPushStatus,
+  getPushSubscriptionDiagnostics,
+  showServiceWorkerNotification,
+} from '../../lib/pwaServiceWorker';
 
 export function NotificationCenter() {
   const {
@@ -41,7 +49,46 @@ export function NotificationCenter() {
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
   const [confirmRejectId, setConfirmRejectId] = useState<string | null>(null);
 
+  const [staffPushDiag, setStaffPushDiag] = useState(() => getPushSubscriptionDiagnostics());
+  const [staffPushSynced, setStaffPushSynced] = useState(false);
+  const [staffPushActivating, setStaffPushActivating] = useState(false);
+  const [staffPushNotice, setStaffPushNotice] = useState<string | null>(null);
+
   const dropdownRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const diag = getPushSubscriptionDiagnostics();
+    setStaffPushDiag(diag);
+    if (diag.permission === 'granted') {
+      void getStaffPushStatus().then((st) => {
+        if (st.subscriptionCount > 0) setStaffPushSynced(true);
+      });
+    }
+  }, [isOpen]);
+
+  const handleEnableStaffPush = async () => {
+    setStaffPushActivating(true);
+    setStaffPushNotice(null);
+    try {
+      const res = await ensureStaffPushSubscription();
+      setStaffPushDiag(getPushSubscriptionDiagnostics());
+      if (res.permission === 'granted' && res.serverSynced) {
+        setStaffPushSynced(true);
+        void showServiceWorkerNotification(
+          'ReForme Center — Alertes cabinet activées',
+          'Vous recevrez les nouvelles demandes RDV et alertes EVA même app fermée.',
+          `staff-welcome-${Date.now()}`,
+          '/#agenda'
+        );
+      } else if (res.permission === 'denied') {
+        setStaffPushNotice('Notifications bloquées dans les paramètres du navigateur.');
+      } else if (res.error) {
+        setStaffPushNotice(res.error);
+      }
+    } finally {
+      setStaffPushActivating(false);
+    }
+  };
 
   // Close on outside click
   useEffect(() => {
@@ -108,12 +155,17 @@ export function NotificationCenter() {
       >
         <Bell className={`h-5 w-5 ${pendingCount > 0 ? 'animate-wiggle text-amber-600' : ''}`} />
         
-        {/* Unread badge */}
-        {pendingCount > 0 && (
+        {/* Unread badge or subtle push-prompt dot */}
+        {pendingCount > 0 ? (
           <span className="absolute -top-1 -right-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-amber-500 px-1.5 text-[11px] font-black text-white shadow-sm ring-2 ring-white">
             {pendingCount > 99 ? '99+' : pendingCount}
           </span>
-        )}
+        ) : staffPushDiag.supported && (!staffPushSynced || staffPushDiag.permission !== 'granted') ? (
+          <span
+            className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-indigo-500 ring-2 ring-white"
+            title="Activer les alertes push arrière-plan"
+          />
+        ) : null}
       </button>
 
       {/* Floating Dropdown / Popover */}
@@ -164,6 +216,60 @@ export function NotificationCenter() {
               </button>
             </div>
           </div>
+
+          {/* Staff Background Push Status Bar */}
+          {staffPushDiag.supported && (
+            <div
+              className={`px-3.5 py-2.5 border-b text-xs flex items-center justify-between gap-2 ${
+                staffPushDiag.permission === 'granted' && staffPushSynced
+                  ? 'bg-emerald-50/80 border-emerald-100 text-emerald-900'
+                  : staffPushDiag.permission === 'denied'
+                  ? 'bg-rose-50 border-rose-100 text-rose-900'
+                  : 'bg-indigo-50 border-indigo-100 text-indigo-950'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {staffPushDiag.permission === 'granted' && staffPushSynced ? (
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                ) : (
+                  <BellRing className="h-4 w-4 text-indigo-600 shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <p className="font-bold truncate">
+                    {staffPushDiag.permission === 'granted' && staffPushSynced
+                      ? 'Alertes Push actives (même app fermée)'
+                      : staffPushDiag.permission === 'denied'
+                      ? 'Notifications bloquées par le navigateur'
+                      : 'Alertes Push (même app fermée)'}
+                  </p>
+                  {staffPushNotice ? (
+                    <p className="text-[11px] text-rose-600">{staffPushNotice}</p>
+                  ) : staffPushDiag.permission === 'denied' ? (
+                    <p className="text-[11px] opacity-85">
+                      Autorisez les notifications dans les réglages du site pour recevoir les demandes hors app.
+                    </p>
+                  ) : !(staffPushDiag.permission === 'granted' && staffPushSynced) ? (
+                    <p className="text-[11px] text-indigo-700">
+                      Recevez les demandes RDV & alertes EVA en direct sur cet appareil.
+                    </p>
+                  ) : null}
+                </div>
+              </div>
+
+              {!(staffPushDiag.permission === 'granted' && staffPushSynced) &&
+                staffPushDiag.permission !== 'denied' && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={staffPushActivating}
+                    onClick={handleEnableStaffPush}
+                    className="h-7 px-2.5 text-xs bg-indigo-600 hover:bg-indigo-700 text-white font-bold shrink-0 rounded-lg"
+                  >
+                    {staffPushActivating ? 'Activation...' : 'Activer'}
+                  </Button>
+                )}
+            </div>
+          )}
 
           {/* Filter Tabs */}
           {pendingCount > 0 && (

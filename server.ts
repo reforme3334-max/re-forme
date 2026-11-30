@@ -2,6 +2,7 @@ import 'dotenv/config';
 import http from 'http';
 import express from 'express';
 import type { Request, Response } from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
@@ -22,6 +23,8 @@ const SUPABASE_ANON_KEY =
 
 const PRIMARY_ADMIN_EMAILS = ['admin@reforme.com', 'reforme3334@gmail.com'];
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PUSH_STORE_PATH = path.join(__dirname, '.reforme-push-store.json');
+const STAFF_PUSH_TAG_PREFIX = '__staff_push:';
 
 interface StoredPushSubscription {
   endpoint: string;
@@ -201,19 +204,178 @@ async function canAccessPatientPush(
   return false;
 }
 
+interface ScheduledAppointmentItem {
+  id: string;
+  date_heure: string;
+  statut: string;
+  motif?: string;
+}
+
+interface PatientReminderRecord {
+  patientId: string;
+  patientName: string;
+  evaLoggedDate?: string;
+  appointments: ScheduledAppointmentItem[];
+  updatedAt: string;
+}
+
+interface PushStoreData {
+  patientSubscriptions: Record<string, StoredPushSubscription[]>;
+  staffSubscriptions: Record<string, StoredPushSubscription[]>;
+  patientReminders: Record<string, PatientReminderRecord>;
+  sentReminderKeys: Record<string, string>;
+}
+
+function loadPushStore(): PushStoreData {
+  const empty: PushStoreData = {
+    patientSubscriptions: {},
+    staffSubscriptions: {},
+    patientReminders: {},
+    sentReminderKeys: {},
+  };
+  try {
+    if (!fs.existsSync(PUSH_STORE_PATH)) return empty;
+    const raw = fs.readFileSync(PUSH_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return empty;
+    return {
+      patientSubscriptions:
+        parsed.patientSubscriptions && typeof parsed.patientSubscriptions === 'object'
+          ? parsed.patientSubscriptions
+          : {},
+      staffSubscriptions:
+        parsed.staffSubscriptions && typeof parsed.staffSubscriptions === 'object'
+          ? parsed.staffSubscriptions
+          : {},
+      patientReminders:
+        parsed.patientReminders && typeof parsed.patientReminders === 'object'
+          ? parsed.patientReminders
+          : {},
+      sentReminderKeys:
+        parsed.sentReminderKeys && typeof parsed.sentReminderKeys === 'object'
+          ? parsed.sentReminderKeys
+          : {},
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function savePushStore(data: PushStoreData): void {
+  try {
+    fs.writeFileSync(PUSH_STORE_PATH, JSON.stringify(data, null, 2), 'utf8');
+  } catch (err) {
+    console.warn('Could not persist push store:', err);
+  }
+}
+
+function getMoroccoDateParts(date = new Date()): {
+  dateStr: string;
+  tomorrowStr: string;
+  hour: number;
+  minute: number;
+} {
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Casablanca',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+  const parts = fmt.formatToParts(date);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || '00';
+  const dateStr = `${get('year')}-${get('month')}-${get('day')}`;
+  const tomorrowFmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Casablanca',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const tomorrowStr = tomorrowFmt.format(new Date(date.getTime() + 24 * 60 * 60 * 1000));
+  return {
+    dateStr,
+    tomorrowStr,
+    hour: Number(get('hour')) % 24,
+    minute: Number(get('minute')),
+  };
+}
+
+function formatMoroccoTimeLabel(isoOrDate: string): string {
+  const d = new Date(isoOrDate);
+  if (isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('fr-FR', {
+    timeZone: 'Africa/Casablanca',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+async function sendWebPushToSubscriptions(
+  subscriptions: StoredPushSubscription[],
+  payload: { title: string; body: string; tag: string; url: string }
+): Promise<{ sent: number; failed: number; expiredEndpoints: Set<string> }> {
+  const vapid = getVapidConfig();
+  if (!vapid.configured || subscriptions.length === 0) {
+    return { sent: 0, failed: 0, expiredEndpoints: new Set<string>() };
+  }
+
+  webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
+  const pushPayload = JSON.stringify(payload);
+
+  let sent = 0;
+  let failed = 0;
+  const expiredEndpoints = new Set<string>();
+
+  await Promise.all(
+    subscriptions.map(async (sub) => {
+      try {
+        await webpush.sendNotification(
+          {
+            endpoint: sub.endpoint,
+            keys: sub.keys,
+          },
+          pushPayload,
+          {
+            TTL: 86400,
+            headers: {
+              Urgency: 'high',
+            },
+          }
+        );
+        sent += 1;
+      } catch (err: any) {
+        failed += 1;
+        const statusCode = Number(err?.statusCode || 0);
+        if (statusCode === 404 || statusCode === 410) {
+          expiredEndpoints.add(sub.endpoint);
+        }
+      }
+    })
+  );
+
+  return { sent, failed, expiredEndpoints };
+}
+
 function parseNotesObject(rawNotes: any): {
   extraFields: Record<string, any>;
   subscriptions: StoredPushSubscription[];
 } {
   let parsedObj: Record<string, any> = {};
-  if (typeof rawNotes === 'string' && rawNotes.trim().startsWith('{')) {
-    try {
-      const parsed = JSON.parse(rawNotes);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        parsedObj = parsed;
+  if (typeof rawNotes === 'string') {
+    const trimmed = rawNotes.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          parsedObj = parsed;
+        }
+      } catch {
+        parsedObj = { legacyNotesText: rawNotes };
       }
-    } catch {
-      parsedObj = {};
+    } else if (trimmed.length > 0) {
+      parsedObj = { legacyNotesText: rawNotes };
     }
   } else if (rawNotes && typeof rawNotes === 'object' && !Array.isArray(rawNotes)) {
     parsedObj = rawNotes;
@@ -263,6 +425,25 @@ async function findSamePersonPatientRows(
   });
 }
 
+function getStoredPatientSubscriptions(patientIds: string[]): StoredPushSubscription[] {
+  const store = loadPushStore();
+  const byEndpoint = new Map<string, StoredPushSubscription>();
+  for (const id of patientIds) {
+    const list = store.patientSubscriptions[id] || [];
+    for (const s of list) {
+      const validated = validatePushSubscription(s);
+      if (validated) {
+        byEndpoint.set(validated.endpoint, {
+          ...validated,
+          createdAt: s.createdAt || new Date().toISOString(),
+          userAgent: s.userAgent,
+        });
+      }
+    }
+  }
+  return Array.from(byEndpoint.values());
+}
+
 async function saveSubscriptionsForPatientTree(
   client: SupabaseClient,
   patientId: string,
@@ -274,29 +455,294 @@ async function saveSubscriptionsForPatientTree(
     .eq('id', patientId)
     .maybeSingle();
 
-  if (!patient) return [];
+  const sameRows = patient ? await findSamePersonPatientRows(client, patient) : [];
+  const targetIds = Array.from(
+    new Set([patientId, ...sameRows.map((r) => r.id)].filter(Boolean))
+  );
 
-  const sameRows = await findSamePersonPatientRows(client, patient);
   const mergedMap = new Map<string, StoredPushSubscription>();
-
-  for (const row of sameRows.length > 0 ? sameRows : [patient]) {
+  for (const row of sameRows.length > 0 ? sameRows : patient ? [patient] : []) {
     const { subscriptions } = parseNotesObject(row.notes_antecedents);
     for (const s of subscriptions) {
       mergedMap.set(s.endpoint, s);
     }
   }
+  for (const s of getStoredPatientSubscriptions(targetIds)) {
+    mergedMap.set(s.endpoint, s);
+  }
 
   const nextSubscriptions = updater(Array.from(mergedMap.values())).slice(-10);
-  const { extraFields } = parseNotesObject(patient.notes_antecedents);
-  const payload = JSON.stringify({
-    ...extraFields,
-    pushSubscriptions: nextSubscriptions,
-  });
 
-  const targetIds = (sameRows.length > 0 ? sameRows : [patient]).map((r) => r.id);
-  await client.from('patients').update({ notes_antecedents: payload }).in('id', targetIds);
+  // Persist in server store so background scheduler & push endpoints always retain valid subscriptions
+  const store = loadPushStore();
+  for (const tid of targetIds) {
+    store.patientSubscriptions[tid] = nextSubscriptions;
+  }
+  savePushStore(store);
+
+  if (patient) {
+    const { extraFields } = parseNotesObject(patient.notes_antecedents);
+    const payload = JSON.stringify({
+      ...extraFields,
+      pushSubscriptions: nextSubscriptions,
+    });
+
+    const { error: updateErr } = await client
+      .from('patients')
+      .update({ notes_antecedents: payload })
+      .in('id', targetIds);
+    if (updateErr) {
+      console.warn('Supabase patient push subscription sync notice:', updateErr.message);
+    }
+  }
 
   return nextSubscriptions;
+}
+
+function parseStaffSubsFromPermissions(permissions: any): StoredPushSubscription[] {
+  if (!Array.isArray(permissions)) return [];
+  const subs: StoredPushSubscription[] = [];
+  for (const tag of permissions) {
+    if (typeof tag === 'string' && tag.startsWith(STAFF_PUSH_TAG_PREFIX)) {
+      try {
+        const rawJson = tag.slice(STAFF_PUSH_TAG_PREFIX.length);
+        const parsed = JSON.parse(rawJson);
+        const validated = validatePushSubscription(parsed);
+        if (validated) {
+          subs.push({
+            ...validated,
+            createdAt: typeof parsed?.createdAt === 'string' ? parsed.createdAt : new Date().toISOString(),
+            userAgent: typeof parsed?.userAgent === 'string' ? parsed.userAgent.slice(0, 200) : undefined,
+          });
+        }
+      } catch {
+        // Ignore malformed tag
+      }
+    }
+  }
+  return subs;
+}
+
+async function saveStaffSubscriptionsForUser(
+  client: SupabaseClient,
+  userId: string,
+  updater: (current: StoredPushSubscription[]) => StoredPushSubscription[]
+): Promise<StoredPushSubscription[]> {
+  const store = loadPushStore();
+  const merged = new Map<string, StoredPushSubscription>();
+
+  for (const s of store.staffSubscriptions[userId] || []) {
+    const validated = validatePushSubscription(s);
+    if (validated) merged.set(validated.endpoint, s);
+  }
+
+  const { data: profile } = await client
+    .from('profiles')
+    .select('id, permissions')
+    .eq('id', userId)
+    .maybeSingle();
+
+  for (const s of parseStaffSubsFromPermissions(profile?.permissions)) {
+    merged.set(s.endpoint, s);
+  }
+
+  const nextSubs = updater(Array.from(merged.values())).slice(-8);
+  store.staffSubscriptions[userId] = nextSubs;
+  savePushStore(store);
+
+  if (profile) {
+    const existingPerms: string[] = Array.isArray(profile.permissions)
+      ? profile.permissions.filter((p: any) => typeof p === 'string' && !p.startsWith(STAFF_PUSH_TAG_PREFIX))
+      : [];
+    const subTags = nextSubs.map((s) => `${STAFF_PUSH_TAG_PREFIX}${JSON.stringify(s)}`);
+    const { error: updateErr } = await client
+      .from('profiles')
+      .update({ permissions: [...existingPerms, ...subTags] })
+      .eq('id', userId);
+    if (updateErr) {
+      console.warn('Supabase staff push subscription sync notice:', updateErr.message);
+    }
+  }
+
+  return nextSubs;
+}
+
+async function collectAllStaffSubscriptions(client?: SupabaseClient): Promise<StoredPushSubscription[]> {
+  const store = loadPushStore();
+  const byEndpoint = new Map<string, StoredPushSubscription>();
+
+  for (const list of Object.values(store.staffSubscriptions)) {
+    for (const s of list || []) {
+      const validated = validatePushSubscription(s);
+      if (validated) {
+        byEndpoint.set(validated.endpoint, {
+          ...validated,
+          createdAt: s.createdAt || new Date().toISOString(),
+          userAgent: s.userAgent,
+        });
+      }
+    }
+  }
+
+  if (client) {
+    try {
+      const { data: staffProfiles } = await client
+        .from('profiles')
+        .select('id, role, permissions')
+        .in('role', ['admin', 'therapeute', 'secretaire']);
+      for (const prof of staffProfiles || []) {
+        for (const s of parseStaffSubsFromPermissions(prof.permissions)) {
+          byEndpoint.set(s.endpoint, s);
+        }
+      }
+    } catch {
+      // Ignore if caller role cannot list staff profiles
+    }
+  }
+
+  return Array.from(byEndpoint.values());
+}
+
+function pruneExpiredFromStore(expiredEndpoints: Set<string>): void {
+  if (expiredEndpoints.size === 0) return;
+  const store = loadPushStore();
+  for (const pid of Object.keys(store.patientSubscriptions)) {
+    store.patientSubscriptions[pid] = (store.patientSubscriptions[pid] || []).filter(
+      (s) => !expiredEndpoints.has(s.endpoint)
+    );
+  }
+  for (const uid of Object.keys(store.staffSubscriptions)) {
+    store.staffSubscriptions[uid] = (store.staffSubscriptions[uid] || []).filter(
+      (s) => !expiredEndpoints.has(s.endpoint)
+    );
+  }
+  savePushStore(store);
+}
+
+async function runBackgroundReminderTick(): Promise<void> {
+  const vapid = getVapidConfig();
+  if (!vapid.configured) return;
+
+  const store = loadPushStore();
+  const now = new Date();
+  const nowMs = now.getTime();
+  const { dateStr: todayStr, tomorrowStr, hour: moroccoHour } = getMoroccoDateParts(now);
+
+  let storeDirty = false;
+  const sevenDaysAgoMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+  for (const [key, ts] of Object.entries(store.sentReminderKeys)) {
+    const parsedMs = new Date(ts).getTime();
+    if (!parsedMs || parsedMs < sevenDaysAgoMs) {
+      delete store.sentReminderKeys[key];
+      storeDirty = true;
+    }
+  }
+
+  const allExpired = new Set<string>();
+
+  for (const record of Object.values(store.patientReminders)) {
+    const subs = getStoredPatientSubscriptions([record.patientId]);
+    if (subs.length === 0) continue;
+
+    let hasUpcomingWithin14Days = false;
+
+    for (const appt of record.appointments || []) {
+      if (!appt?.id || !appt?.date_heure) continue;
+      if (appt.statut === 'Annulé' || appt.statut === 'Effectué') continue;
+
+      const apptDate = new Date(appt.date_heure);
+      const apptMs = apptDate.getTime();
+      if (isNaN(apptMs)) continue;
+
+      const diffMin = (apptMs - nowMs) / 60000;
+      if (diffMin > 0 && diffMin <= 14 * 24 * 60) {
+        hasUpcomingWithin14Days = true;
+      }
+
+      const apptParts = getMoroccoDateParts(apptDate);
+      const timeLabel = formatMoroccoTimeLabel(appt.date_heure);
+
+      // 1. Imminent reminder (~2h before session)
+      if (diffMin >= 10 && diffMin <= 125) {
+        const h2Key = `h2_${record.patientId}_${appt.id}`;
+        if (!store.sentReminderKeys[h2Key]) {
+          const res = await sendWebPushToSubscriptions(subs, {
+            title: `Rappel RDV à ${timeLabel} — ReForme Center`,
+            body: `Votre séance de kinésithérapie commence bientôt (${timeLabel}). Pensez à noter votre score EVA avant votre arrivée.`,
+            tag: h2Key,
+            url: '/#espace-patient',
+          });
+          res.expiredEndpoints.forEach((e) => allExpired.add(e));
+          if (res.sent > 0) {
+            store.sentReminderKeys[h2Key] = now.toISOString();
+            storeDirty = true;
+          }
+        }
+      } else if (apptParts.dateStr === todayStr && diffMin > 125 && moroccoHour >= 8) {
+        // 2a. Morning reminder for today's appointment
+        const dayKey = `day_${record.patientId}_${appt.id}_${todayStr}`;
+        if (!store.sentReminderKeys[dayKey]) {
+          const res = await sendWebPushToSubscriptions(subs, {
+            title: `Séance aujourd'hui à ${timeLabel}`,
+            body: `Rappel : votre rendez-vous au Centre ReForme est prévu aujourd'hui à ${timeLabel}.`,
+            tag: dayKey,
+            url: '/#espace-patient',
+          });
+          res.expiredEndpoints.forEach((e) => allExpired.add(e));
+          if (res.sent > 0) {
+            store.sentReminderKeys[dayKey] = now.toISOString();
+            storeDirty = true;
+          }
+        }
+      } else if (apptParts.dateStr === tomorrowStr && moroccoHour >= 17) {
+        // 2b. Evening J-1 reminder for tomorrow's appointment
+        const j1Key = `j1_${record.patientId}_${appt.id}_${todayStr}`;
+        if (!store.sentReminderKeys[j1Key]) {
+          const res = await sendWebPushToSubscriptions(subs, {
+            title: `Rappel RDV demain à ${timeLabel}`,
+            body: `Votre prochaine séance au Centre ReForme est programmée demain à ${timeLabel}.`,
+            tag: j1Key,
+            url: '/#espace-patient',
+          });
+          res.expiredEndpoints.forEach((e) => allExpired.add(e));
+          if (res.sent > 0) {
+            store.sentReminderKeys[j1Key] = now.toISOString();
+            storeDirty = true;
+          }
+        }
+      }
+    }
+
+    // 3. Daily EVA reminder in the evening if patient has upcoming care & hasn't logged EVA today
+    if (
+      hasUpcomingWithin14Days &&
+      record.evaLoggedDate !== todayStr &&
+      moroccoHour >= 18 &&
+      moroccoHour <= 21
+    ) {
+      const evaKey = `eva_${record.patientId}_${todayStr}`;
+      if (!store.sentReminderKeys[evaKey]) {
+        const res = await sendWebPushToSubscriptions(subs, {
+          title: 'Suivi douleur EVA du jour',
+          body: 'Prenez 10 secondes pour noter votre niveau de douleur (1 à 10) dans votre Espace Patient.',
+          tag: evaKey,
+          url: '/#espace-patient',
+        });
+        res.expiredEndpoints.forEach((e) => allExpired.add(e));
+        if (res.sent > 0) {
+          store.sentReminderKeys[evaKey] = now.toISOString();
+          storeDirty = true;
+        }
+      }
+    }
+  }
+
+  if (storeDirty) {
+    savePushStore(store);
+  }
+  if (allExpired.size > 0) {
+    pruneExpiredFromStore(allExpired);
+  }
 }
 
 async function startServer() {
@@ -344,10 +790,14 @@ async function startServer() {
       }
 
       const sameRows = await findSamePersonPatientRows(auth.client, patient);
+      const targetIds = Array.from(new Set([patientId, ...sameRows.map((r) => r.id)]));
       const endpoints = new Set<string>();
       for (const row of sameRows.length > 0 ? sameRows : [patient]) {
         const { subscriptions } = parseNotesObject(row.notes_antecedents);
         subscriptions.forEach((s) => endpoints.add(s.endpoint));
+      }
+      for (const s of getStoredPatientSubscriptions(targetIds)) {
+        endpoints.add(s.endpoint);
       }
 
       const vapid = getVapidConfig();
@@ -520,12 +970,16 @@ async function startServer() {
       }
 
       const sameRows = await findSamePersonPatientRows(auth.client, patient);
+      const targetIds = Array.from(new Set([patientId, ...sameRows.map((r) => r.id)]));
       const subsByEndpoint = new Map<string, StoredPushSubscription>();
       for (const row of sameRows.length > 0 ? sameRows : [patient]) {
         const { subscriptions } = parseNotesObject(row.notes_antecedents);
         for (const s of subscriptions) {
           subsByEndpoint.set(s.endpoint, s);
         }
+      }
+      for (const s of getStoredPatientSubscriptions(targetIds)) {
+        subsByEndpoint.set(s.endpoint, s);
       }
 
       const subscriptions = Array.from(subsByEndpoint.values());
@@ -540,34 +994,12 @@ async function startServer() {
         return;
       }
 
-      webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
-      const pushPayload = JSON.stringify({ title, body, tag, url });
-
-      let sent = 0;
-      let failed = 0;
-      const expiredEndpoints = new Set<string>();
-
-      await Promise.all(
-        subscriptions.map(async (sub) => {
-          try {
-            await webpush.sendNotification(
-              {
-                endpoint: sub.endpoint,
-                keys: sub.keys,
-              },
-              pushPayload,
-              { TTL: 86400 }
-            );
-            sent += 1;
-          } catch (err: any) {
-            failed += 1;
-            const statusCode = Number(err?.statusCode || 0);
-            if (statusCode === 404 || statusCode === 410) {
-              expiredEndpoints.add(sub.endpoint);
-            }
-          }
-        })
-      );
+      const { sent, failed, expiredEndpoints } = await sendWebPushToSubscriptions(subscriptions, {
+        title,
+        body,
+        tag,
+        url,
+      });
 
       if (expiredEndpoints.size > 0) {
         await saveSubscriptionsForPatientTree(auth.client, patientId, (current) =>
@@ -583,6 +1015,261 @@ async function startServer() {
       });
     } catch {
       res.status(500).json({ error: "Erreur lors de l'envoi de la notification push." });
+    }
+  });
+
+  app.get('/api/push/staff/status', async (req: Request, res: Response) => {
+    try {
+      const auth = await verifySupabaseAuth(req);
+      if (!auth) {
+        res.status(401).json({ error: 'Authentification requise.' });
+        return;
+      }
+      const isStaff = await isClinicStaffUser(auth.client, auth.user);
+      if (!isStaff) {
+        res.status(403).json({ error: 'Accès réservé à l’équipe du cabinet.' });
+        return;
+      }
+      const subs = await collectAllStaffSubscriptions(auth.client);
+      const vapid = getVapidConfig();
+      res.json({
+        configured: vapid.configured,
+        subscriptionCount: subs.length,
+      });
+    } catch {
+      res.status(500).json({ error: 'Erreur lors de la vérification du statut push équipe.' });
+    }
+  });
+
+  app.post('/api/push/staff/subscribe', async (req: Request, res: Response) => {
+    try {
+      const auth = await verifySupabaseAuth(req);
+      if (!auth) {
+        res.status(401).json({ error: 'Authentification requise.' });
+        return;
+      }
+      const isStaff = await isClinicStaffUser(auth.client, auth.user);
+      if (!isStaff) {
+        res.status(403).json({ error: 'Accès réservé à l’équipe du cabinet.' });
+        return;
+      }
+      const validatedSub = validatePushSubscription(req.body?.subscription);
+      if (!validatedSub) {
+        res.status(400).json({ error: 'Souscription Web Push invalide.' });
+        return;
+      }
+
+      const userAgent =
+        typeof req.headers['user-agent'] === 'string'
+          ? req.headers['user-agent'].slice(0, 200)
+          : undefined;
+
+      const updated = await saveStaffSubscriptionsForUser(auth.client, auth.user.id, (current) => {
+        const filtered = current.filter((item) => item.endpoint !== validatedSub.endpoint);
+        return [
+          ...filtered,
+          {
+            ...validatedSub,
+            createdAt: new Date().toISOString(),
+            userAgent,
+          },
+        ];
+      });
+
+      res.json({
+        success: true,
+        subscriptionCount: updated.length,
+      });
+    } catch {
+      res.status(500).json({ error: "Impossible d'enregistrer l'abonnement push équipe." });
+    }
+  });
+
+  app.post('/api/push/staff/unsubscribe', async (req: Request, res: Response) => {
+    try {
+      const auth = await verifySupabaseAuth(req);
+      if (!auth) {
+        res.status(401).json({ error: 'Authentification requise.' });
+        return;
+      }
+      const isStaff = await isClinicStaffUser(auth.client, auth.user);
+      if (!isStaff) {
+        res.status(403).json({ error: 'Accès réservé à l’équipe du cabinet.' });
+        return;
+      }
+      const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : '';
+      if (!endpoint) {
+        res.status(400).json({ error: 'Endpoint manquant.' });
+        return;
+      }
+
+      const updated = await saveStaffSubscriptionsForUser(auth.client, auth.user.id, (current) =>
+        current.filter((item) => item.endpoint !== endpoint)
+      );
+
+      res.json({
+        success: true,
+        subscriptionCount: updated.length,
+      });
+    } catch {
+      res.status(500).json({ error: "Impossible de supprimer l'abonnement push équipe." });
+    }
+  });
+
+  app.post('/api/push/staff/notify', async (req: Request, res: Response) => {
+    try {
+      const auth = await verifySupabaseAuth(req);
+      if (!auth) {
+        res.status(401).json({ error: 'Authentification requise.' });
+        return;
+      }
+
+      const isStaff = await isClinicStaffUser(auth.client, auth.user);
+      const alertType = typeof req.body?.alertType === 'string' ? req.body.alertType.trim() : 'rdv_request';
+      const allowedPatientAlertTypes = ['rdv_request', 'reschedule_request', 'eva_alert'];
+
+      if (!isStaff && !allowedPatientAlertTypes.includes(alertType)) {
+        res.status(403).json({ error: 'Type de notification non autorisé.' });
+        return;
+      }
+
+      const vapid = getVapidConfig();
+      if (!vapid.configured) {
+        res.json({ configured: false, sent: 0, failed: 0, pruned: 0 });
+        return;
+      }
+
+      const title =
+        typeof req.body?.title === 'string' && req.body.title.trim()
+          ? req.body.title.trim().slice(0, 140)
+          : 'Nouvelle demande ReForme Center';
+      const body =
+        typeof req.body?.body === 'string' && req.body.body.trim()
+          ? req.body.body.trim().slice(0, 500)
+          : 'Un patient vient d’envoyer une demande sur son portail.';
+      const url = sanitizeRelativeUrl(req.body?.url || '/#agenda');
+      const tag =
+        typeof req.body?.tag === 'string' && req.body.tag.trim()
+          ? req.body.tag.trim().slice(0, 80)
+          : `staff-${alertType}-${Date.now()}`;
+
+      const staffSubs = await collectAllStaffSubscriptions(isStaff ? auth.client : undefined);
+      if (staffSubs.length === 0) {
+        res.json({
+          configured: true,
+          sent: 0,
+          failed: 0,
+          pruned: 0,
+          reason: 'No subscribed staff devices',
+        });
+        return;
+      }
+
+      const { sent, failed, expiredEndpoints } = await sendWebPushToSubscriptions(staffSubs, {
+        title,
+        body,
+        tag,
+        url,
+      });
+
+      if (expiredEndpoints.size > 0) {
+        pruneExpiredFromStore(expiredEndpoints);
+      }
+
+      res.json({
+        configured: true,
+        sent,
+        failed,
+        pruned: expiredEndpoints.size,
+      });
+    } catch {
+      res.status(500).json({ error: "Erreur lors de l'envoi push vers le cabinet." });
+    }
+  });
+
+  app.post('/api/push/sync-reminders', async (req: Request, res: Response) => {
+    try {
+      const auth = await verifySupabaseAuth(req);
+      if (!auth) {
+        res.status(401).json({ error: 'Authentification requise.' });
+        return;
+      }
+
+      const isStaff = await isClinicStaffUser(auth.client, auth.user);
+      const rawItems = Array.isArray(req.body?.items)
+        ? req.body.items
+        : req.body?.patientId
+        ? [req.body]
+        : [];
+
+      if (rawItems.length === 0) {
+        res.status(400).json({ error: 'Aucun rappel à synchroniser.' });
+        return;
+      }
+
+      if (!isStaff && rawItems.length > 1) {
+        res.status(403).json({ error: 'Synchronisation multiple réservée à l’équipe.' });
+        return;
+      }
+
+      const store = loadPushStore();
+      let syncedCount = 0;
+
+      for (const item of rawItems.slice(0, 150)) {
+        const patientId = typeof item?.patientId === 'string' ? item.patientId.trim() : '';
+        if (!UUID_REGEX.test(patientId)) continue;
+
+        if (!isStaff) {
+          const { data: patRow } = await auth.client
+            .from('patients')
+            .select('id, telephone, email')
+            .eq('id', patientId)
+            .maybeSingle();
+          if (!patRow || !(await canAccessPatientPush(auth.client, auth.user, patRow))) {
+            continue;
+          }
+        }
+
+        const patientName =
+          typeof item?.patientName === 'string'
+            ? item.patientName.trim().slice(0, 80)
+            : 'Patient';
+        const evaLoggedDate =
+          typeof item?.evaLoggedDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.evaLoggedDate)
+            ? item.evaLoggedDate
+            : undefined;
+        const appts: ScheduledAppointmentItem[] = Array.isArray(item?.appointments)
+          ? item.appointments
+              .filter(
+                (a: any) =>
+                  a &&
+                  typeof a.id === 'string' &&
+                  typeof a.date_heure === 'string' &&
+                  !isNaN(new Date(a.date_heure).getTime())
+              )
+              .slice(0, 20)
+              .map((a: any) => ({
+                id: String(a.id).slice(0, 64),
+                date_heure: String(a.date_heure).slice(0, 40),
+                statut: String(a.statut || 'Programmé').slice(0, 32),
+                motif: typeof a.motif === 'string' ? a.motif.slice(0, 100) : undefined,
+              }))
+          : [];
+
+        store.patientReminders[patientId] = {
+          patientId,
+          patientName,
+          evaLoggedDate,
+          appointments: appts,
+          updatedAt: new Date().toISOString(),
+        };
+        syncedCount += 1;
+      }
+
+      savePushStore(store);
+      res.json({ success: true, syncedCount });
+    } catch {
+      res.status(500).json({ error: 'Erreur lors de la synchronisation des rappels.' });
     }
   });
 
@@ -617,6 +1304,12 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`ReForme server listening on http://0.0.0.0:${PORT}`);
+    setTimeout(() => {
+      void runBackgroundReminderTick().catch(() => {});
+    }, 15_000);
+    setInterval(() => {
+      void runBackgroundReminderTick().catch(() => {});
+    }, 60_000);
   });
 }
 

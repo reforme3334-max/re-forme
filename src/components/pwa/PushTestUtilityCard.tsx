@@ -13,7 +13,10 @@ import { Card, CardContent, CardHeader, CardTitle } from '../ui/card';
 import { Button } from '../ui/button';
 import {
   ensurePushSubscription,
+  ensureStaffPushSubscription,
+  getStaffPushStatus,
   getVapidPublicKey,
+  notifyStaffViaPush,
   sendServerTestPush,
   ServerPushSendResult,
 } from '../../lib/pwaServiceWorker';
@@ -94,14 +97,20 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
   const [bindingDevice, setBindingDevice] = useState<boolean>(false);
   const [bindFeedback, setBindFeedback] = useState<string>('');
 
+  // Staff background push verification
+  const [staffSubCount, setStaffSubCount] = useState<number>(0);
+  const [staffPushBusy, setStaffPushBusy] = useState<boolean>(false);
+  const [staffPushFeedback, setStaffPushFeedback] = useState<string>('');
+
   const loadVapidStatus = async () => {
     setVapidStatus((prev) => ({ ...prev, loading: true }));
-    const info = await getVapidPublicKey();
+    const [info, staffInfo] = await Promise.all([getVapidPublicKey(), getStaffPushStatus()]);
     setVapidStatus({
       loading: false,
       configured: info.serverConfigured,
       hasPublicKey: Boolean(info.publicKey),
     });
+    setStaffSubCount(staffInfo.subscriptionCount);
   };
 
   useEffect(() => {
@@ -261,6 +270,57 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
       }
     } finally {
       setBindingDevice(false);
+    }
+  };
+
+  const handleEnableAndTestStaffPush = async (sendTest: boolean) => {
+    setStaffPushBusy(true);
+    setStaffPushFeedback('');
+    try {
+      const subRes = await ensureStaffPushSubscription();
+      if (subRes.permission === 'unsupported') {
+        setStaffPushFeedback("Ce navigateur ne supporte pas les notifications push.");
+        return;
+      }
+      if (subRes.permission === 'denied') {
+        setStaffPushFeedback(
+          'Les notifications sont bloquées dans ce navigateur. Autorisez-les dans les paramètres du site.'
+        );
+        return;
+      }
+      if (!subRes.serverSynced) {
+        setStaffPushFeedback(
+          subRes.error || "Impossible d'enregistrer cet appareil côté serveur."
+        );
+        return;
+      }
+      setStaffSubCount(Math.max(1, subRes.subscriptionCount));
+
+      if (!sendTest) {
+        setStaffPushFeedback(
+          'Cet appareil cabinet est activé ! Vous recevrez les demandes RDV même app fermée.'
+        );
+        return;
+      }
+
+      const pushRes = await notifyStaffViaPush({
+        alertType: 'rdv_request',
+        title: 'Test Cabinet — Notification arrière-plan ✓',
+        body: 'Les demandes RDV, reports et alertes EVA apparaîtront même si ReForme est fermé.',
+        url: '/#agenda',
+        tag: `staff-test-${Date.now()}`,
+      });
+      if (pushRes.ok && pushRes.sent > 0) {
+        setStaffPushFeedback(
+          `Push cabinet envoyé à ${pushRes.sent} appareil(s). Fermez l'app et vérifiez la réception !`
+        );
+      } else {
+        setStaffPushFeedback(
+          pushRes.error || `Envoi terminé (${pushRes.sent} reçu, ${pushRes.reason || '0'}).`
+        );
+      }
+    } finally {
+      setStaffPushBusy(false);
     }
   };
 
@@ -509,6 +569,48 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
               </div>
             </div>
           )}
+
+          {/* Staff/Admin background push testing */}
+          <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200/80 space-y-2.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-bold text-indigo-950 flex items-center gap-1.5">
+                  <BellRing className="h-3.5 w-3.5 text-indigo-600" />
+                  Notifications Cabinet / Admin (même app fermée)
+                </p>
+                <p className="text-[11px] text-indigo-800/80 mt-0.5">
+                  Active et teste la réception des nouvelles demandes RDV &amp; alertes EVA sur vos appareils secrétariat/kiné ({staffSubCount} appareil{staffSubCount > 1 ? 's' : ''} cabinet actif{staffSubCount > 1 ? 's' : ''}).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={staffPushBusy}
+                  onClick={() => handleEnableAndTestStaffPush(false)}
+                  className="h-8 px-2.5 text-xs font-bold bg-white border-indigo-200 text-indigo-800 hover:bg-indigo-100 rounded-lg"
+                >
+                  Activer cet appareil
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={staffPushBusy || !vapidStatus.configured}
+                  onClick={() => handleEnableAndTestStaffPush(true)}
+                  className="h-8 px-3 text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg gap-1.5"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  {staffPushBusy ? 'Envoi...' : 'Tester Push Cabinet'}
+                </Button>
+              </div>
+            </div>
+            {staffPushFeedback && (
+              <p className="text-xs font-medium text-indigo-900 bg-white/80 border border-indigo-200 rounded-lg px-2.5 py-1.5">
+                {staffPushFeedback}
+              </p>
+            )}
+          </div>
 
           {/* Quick self-subscription helper for immediate admin verification */}
           <div className="pt-2 border-t border-slate-100">
