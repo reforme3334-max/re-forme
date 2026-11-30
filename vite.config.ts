@@ -22,6 +22,14 @@ export default defineConfig(({mode}) => {
                   'transport.connect(createHMRHandler(handleMessage));',
                   '/* HMR disabled: WebSocket transport connection skipped */'
                 )
+                .replace(
+                  'throw new Error("send was called before connect");',
+                  'return; /* HMR disabled */'
+                )
+                .replace(
+                  'throw new Error("invoke was called before connect");',
+                  'return; /* HMR disabled */'
+                )
                 .replace('ws.send(JSON.stringify(data));', 'ws?.send(JSON.stringify(data));'),
               map: null,
             };
