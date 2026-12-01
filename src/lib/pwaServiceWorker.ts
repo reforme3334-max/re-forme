@@ -174,39 +174,89 @@ async function getActivePushSubscription(
   return subscription;
 }
 
-export async function getVapidPublicKey(): Promise<{
+export interface VapidPublicKeyStatus {
   publicKey: string | null;
   serverConfigured: boolean;
   apiReachable: boolean;
-}> {
-  const envKey = (import.meta.env.VITE_VAPID_PUBLIC_KEY || '').trim();
-  try {
-    const res = await fetch('/api/push/vapid-public-key', {
-      headers: { Accept: 'application/json' },
-    });
-    const contentType = res.headers.get('content-type') || '';
-    if (res.ok && contentType.includes('application/json')) {
-      const data = await res.json();
-      const serverKey = typeof data?.publicKey === 'string' ? data.publicKey.trim() : '';
-      return {
-        publicKey: serverKey || envKey || null,
-        serverConfigured: Boolean(data?.configured),
-        apiReachable: true,
-      };
-    }
-  } catch {
-    // Offline or server unreachable
+}
+
+let cachedVapidStatus: { value: VapidPublicKeyStatus; expiresAt: number } | null = null;
+let inflightVapidProbe: Promise<VapidPublicKeyStatus> | null = null;
+
+export async function getVapidPublicKey(forceRefresh = false): Promise<VapidPublicKeyStatus> {
+  if (!forceRefresh && cachedVapidStatus && cachedVapidStatus.expiresAt > Date.now()) {
+    return cachedVapidStatus.value;
   }
-  return {
-    publicKey: envKey || null,
-    serverConfigured: false,
-    apiReachable: false,
-  };
+  if (!forceRefresh && inflightVapidProbe) {
+    return inflightVapidProbe;
+  }
+
+  const probe = (async (): Promise<VapidPublicKeyStatus> => {
+    const envKey = (import.meta.env.VITE_VAPID_PUBLIC_KEY || '').trim();
+    try {
+      const res = await fetch('/api/push/vapid-public-key', {
+        headers: { Accept: 'application/json' },
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = await res.json();
+        const serverKey = typeof data?.publicKey === 'string' ? data.publicKey.trim() : '';
+        const value: VapidPublicKeyStatus = {
+          publicKey: serverKey || envKey || null,
+          serverConfigured: Boolean(data?.configured),
+          apiReachable: true,
+        };
+        cachedVapidStatus = { value, expiresAt: Date.now() + 120_000 };
+        return value;
+      }
+    } catch {
+      // Offline or static host
+    }
+    const fallback: VapidPublicKeyStatus = {
+      publicKey: envKey || null,
+      serverConfigured: false,
+      apiReachable: false,
+    };
+    cachedVapidStatus = { value: fallback, expiresAt: Date.now() + 30_000 };
+    return fallback;
+  })();
+
+  inflightVapidProbe = probe;
+  try {
+    return await probe;
+  } finally {
+    if (inflightVapidProbe === probe) {
+      inflightVapidProbe = null;
+    }
+  }
+}
+
+export async function enableLocalNotificationsOnly(): Promise<{
+  permission: NotificationPermission | 'unsupported';
+  swReady: boolean;
+}> {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return { permission: 'unsupported', swReady: false };
+  }
+  let permission = window.Notification.permission;
+  if (permission === 'default') {
+    permission = await window.Notification.requestPermission();
+  }
+  let swReady = false;
+  if (permission === 'granted' && 'serviceWorker' in navigator) {
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      swReady = Boolean(reg);
+    } catch {
+      swReady = false;
+    }
+  }
+  return { permission, swReady };
 }
 
 function formatPushHttpError(res: Response, parsedData: any): string {
   if (res.status === 404) {
-    return 'Service Push (/api/push) introuvable (404). Vérifiez que le serveur backend ou les fonctions API sont bien démarrés.';
+    return 'Service Push (/api/push) indisponible sur cet hébergement statique.';
   }
   if (parsedData?.error && typeof parsedData.error === 'string') {
     return parsedData.error;
@@ -358,23 +408,27 @@ export async function syncExistingPushSubscription(patientId: string): Promise<{
   };
 }
 
-export async function getStaffPushStatus(): Promise<{
+export async function getStaffPushStatus(forceRefresh = false): Promise<{
   configured: boolean;
   subscriptionCount: number;
 }> {
   try {
+    const vapidInfo = await getVapidPublicKey(forceRefresh);
+    if (!vapidInfo.apiReachable) {
+      return { configured: false, subscriptionCount: 0 };
+    }
     const {
       data: { session },
     } = await supabase.auth.getSession();
     if (!session?.access_token) {
-      return { configured: false, subscriptionCount: 0 };
+      return { configured: vapidInfo.serverConfigured, subscriptionCount: 0 };
     }
     const res = await fetch('/api/push/staff/status', {
       headers: {
         Authorization: `Bearer ${session.access_token}`,
       },
     });
-    if (!res.ok) return { configured: false, subscriptionCount: 0 };
+    if (!res.ok) return { configured: vapidInfo.serverConfigured, subscriptionCount: 0 };
     const data = await res.json();
     return {
       configured: Boolean(data?.configured),
@@ -535,6 +589,20 @@ export async function notifyStaffViaPush(params: {
       };
     }
 
+    const vapidInfo = await getVapidPublicKey();
+    if (!vapidInfo.apiReachable || !vapidInfo.serverConfigured) {
+      return {
+        ok: false,
+        configured: false,
+        sent: 0,
+        failed: 0,
+        pruned: 0,
+        error: !vapidInfo.apiReachable
+          ? 'Mode local actif (serveur push non disponible sur cet hébergement).'
+          : 'Clés VAPID serveur non configurées.',
+      };
+    }
+
     const res = await fetch('/api/push/staff/notify', {
       method: 'POST',
       headers: {
@@ -605,6 +673,9 @@ export async function syncPatientsBatchBackgroundReminders(
 ): Promise<boolean> {
   if (!items || items.length === 0) return false;
   try {
+    const vapidInfo = await getVapidPublicKey();
+    if (!vapidInfo.apiReachable || !vapidInfo.serverConfigured) return false;
+
     const {
       data: { session },
     } = await supabase.auth.getSession();

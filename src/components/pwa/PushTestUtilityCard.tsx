@@ -12,12 +12,14 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/card';
 import { Button } from '../ui/button';
 import {
+  enableLocalNotificationsOnly,
   ensurePushSubscription,
   ensureStaffPushSubscription,
   getStaffPushStatus,
   getVapidPublicKey,
   notifyStaffViaPush,
   sendServerTestPush,
+  showServiceWorkerNotification,
   ServerPushSendResult,
 } from '../../lib/pwaServiceWorker';
 import { sendPatientNotification } from '../../lib/patientNotificationsService';
@@ -103,9 +105,12 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
   const [staffPushBusy, setStaffPushBusy] = useState<boolean>(false);
   const [staffPushFeedback, setStaffPushFeedback] = useState<string>('');
 
-  const loadVapidStatus = async () => {
+  const loadVapidStatus = async (forceRefresh = false) => {
     setVapidStatus((prev) => ({ ...prev, loading: true }));
-    const [info, staffInfo] = await Promise.all([getVapidPublicKey(), getStaffPushStatus()]);
+    const [info, staffInfo] = await Promise.all([
+      getVapidPublicKey(forceRefresh),
+      getStaffPushStatus(forceRefresh),
+    ]);
     setVapidStatus({
       loading: false,
       configured: info.serverConfigured,
@@ -190,7 +195,7 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
-      await Promise.all([loadVapidStatus(), onRefreshData?.()]);
+      await Promise.all([loadVapidStatus(true), onRefreshData?.()]);
     } finally {
       setRefreshing(false);
     }
@@ -280,6 +285,39 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
     setStaffPushBusy(true);
     setStaffPushFeedback('');
     try {
+      // If server Web Push + VAPID aren't active on this static host, seamlessly enable & test local SW notifications
+      if (!vapidStatus.apiReachable || !vapidStatus.configured) {
+        const localRes = await enableLocalNotificationsOnly();
+        if (localRes.permission === 'unsupported') {
+          setStaffPushFeedback("Ce navigateur ne supporte pas l'API Notifications.");
+          return;
+        }
+        if (localRes.permission === 'denied') {
+          setStaffPushFeedback(
+            'Les notifications sont bloquées dans ce navigateur. Autorisez-les dans les paramètres du site.'
+          );
+          return;
+        }
+        if (!sendTest) {
+          setStaffPushFeedback(
+            'Notifications navigateur activées sur cet appareil ! Les alertes RDV et EVA apparaîtront en temps réel.'
+          );
+          return;
+        }
+        const shown = await showServiceWorkerNotification(
+          'Test Cabinet — ReForme Center ✓',
+          'Les notifications locales Service Worker fonctionnent correctement sur cet appareil.',
+          `staff-local-test-${Date.now()}`,
+          '/#agenda'
+        );
+        setStaffPushFeedback(
+          shown
+            ? 'Notification de test envoyée via le Service Worker sur cet appareil !'
+            : "Permission accordée, mais le navigateur n'a pas pu afficher la notification (vérifiez les réglages système)."
+        );
+        return;
+      }
+
       const subRes = await ensureStaffPushSubscription();
       if (subRes.permission === 'unsupported') {
         setStaffPushFeedback("Ce navigateur ne supporte pas les notifications push.");
@@ -327,6 +365,11 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
     }
   };
 
+  const localPermissionGranted =
+    typeof window !== 'undefined' &&
+    'Notification' in window &&
+    window.Notification.permission === 'granted';
+
   return (
     <div className="mt-4">
       <Card className="border-0 shadow-sm border-t-4 border-t-emerald-500">
@@ -348,21 +391,23 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold border ${
                   vapidStatus.loading
                     ? 'bg-slate-50 text-slate-500 border-slate-200'
-                    : !vapidStatus.apiReachable
-                    ? 'bg-rose-50 text-rose-700 border-rose-200'
-                    : vapidStatus.configured
+                    : vapidStatus.apiReachable && vapidStatus.configured
                     ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : !vapidStatus.apiReachable
+                    ? 'bg-blue-50 text-blue-700 border-blue-200'
                     : 'bg-amber-50 text-amber-800 border-amber-200'
                 }`}
               >
                 <Wifi className="h-3.5 w-3.5" />
                 {vapidStatus.loading
                   ? 'Vérification...'
-                  : !vapidStatus.apiReachable
-                  ? 'API Push indisponible (404)'
-                  : vapidStatus.configured
+                  : vapidStatus.apiReachable && vapidStatus.configured
                   ? 'VAPID Serveur Actif'
-                  : 'Clés VAPID manquantes'}
+                  : !vapidStatus.apiReachable
+                  ? localPermissionGranted
+                    ? 'Mode Local PWA Actif'
+                    : 'Mode Local (Navigateur)'
+                  : 'Clés VAPID à configurer'}
               </span>
 
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold bg-slate-100 text-slate-700 border border-slate-200">
@@ -594,7 +639,7 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={staffPushBusy || !vapidStatus.apiReachable || !vapidStatus.configured}
+                  disabled={staffPushBusy}
                   onClick={() => handleEnableAndTestStaffPush(false)}
                   className="h-8 px-2.5 text-xs font-bold bg-white border-indigo-200 text-indigo-800 hover:bg-indigo-100 rounded-lg"
                 >
@@ -603,20 +648,24 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
                 <Button
                   type="button"
                   size="sm"
-                  disabled={staffPushBusy || !vapidStatus.configured}
+                  disabled={staffPushBusy}
                   onClick={() => handleEnableAndTestStaffPush(true)}
                   className="h-8 px-3 text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg gap-1.5"
                 >
                   <Send className="h-3.5 w-3.5" />
-                  {staffPushBusy ? 'Envoi...' : 'Tester Push Cabinet'}
+                  {staffPushBusy
+                    ? 'Envoi...'
+                    : vapidStatus.apiReachable && vapidStatus.configured
+                    ? 'Tester Push Cabinet'
+                    : 'Tester Notification'}
                 </Button>
               </div>
             </div>
             {!vapidStatus.loading && (!vapidStatus.apiReachable || !vapidStatus.configured) && (
-              <p className="text-[11px] font-medium text-amber-800 bg-amber-50/90 border border-amber-200 rounded-lg px-2.5 py-1.5">
+              <p className="text-[11px] font-medium text-indigo-900/80 bg-white/70 border border-indigo-200/80 rounded-lg px-2.5 py-1.5">
                 {!vapidStatus.apiReachable
-                  ? "L'API serveur /api/push ne répond pas (404) sur cet hébergement. Déployez les routes /api ou exécutez l'application via server.ts."
-                  : 'Configurez les variables VAPID_PUBLIC_KEY et VAPID_PRIVATE_KEY côté serveur (Vercel / .env) pour activer les notifications push.'}
+                  ? "Hébergement statique détecté : les alertes navigateur / Service Worker fonctionnent en direct dès que l'app est ouverte. Pour les push application complètement fermée, utilisez le mode serveur avec VAPID."
+                  : 'API serveur détectée : renseignez VAPID_PUBLIC_KEY et VAPID_PRIVATE_KEY dans vos variables d’environnement pour activer les push en arrière-plan.'}
               </p>
             )}
             {staffPushFeedback && (

@@ -1,7 +1,7 @@
 import { supabase } from './supabaseClient';
 import { parseExercisesFromPatient, parsePainLogsFromPatient } from './exercisesService';
 import { parseClinicDate } from './timeUtils';
-import { showServiceWorkerNotification } from './pwaServiceWorker';
+import { getVapidPublicKey, showServiceWorkerNotification } from './pwaServiceWorker';
 
 export type PatientNotificationType = 'eva_encouragement' | 'rdv_reminder' | 'general';
 
@@ -25,6 +25,11 @@ async function dispatchServerWebPush(params: {
   url?: string;
 }): Promise<{ sent: number; configured: boolean }> {
   try {
+    const vapid = await getVapidPublicKey();
+    if (!vapid.apiReachable || !vapid.serverConfigured) {
+      return { sent: 0, configured: false };
+    }
+
     const {
       data: { session },
     } = await supabase.auth.getSession();
