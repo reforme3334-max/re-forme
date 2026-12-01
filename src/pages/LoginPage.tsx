@@ -1,6 +1,14 @@
 import React, { useState, useEffect } from 'react';
-import { supabase, supabaseUrl, supabaseAnonKey, clearStoredAuthSession } from '../lib/supabaseClient';
-import { Lock, Mail, Phone, AlertCircle, CheckCircle, Eye, EyeOff, ArrowRight, LogOut, MessageCircle } from 'lucide-react';
+import {
+  supabase,
+  supabaseUrl,
+  supabaseAnonKey,
+  clearStoredAuthSession,
+  getStaySignedInPreference,
+  setStaySignedInPreference,
+  hasStoredAuthSession,
+} from '../lib/supabaseClient';
+import { Lock, Mail, Phone, AlertCircle, CheckCircle, Eye, EyeOff, ArrowRight, LogOut, MessageCircle, Check } from 'lucide-react';
 import { Card, CardContent } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { PWAInstallButton } from '../components/pwa/PWAInstallButton';
@@ -28,9 +36,9 @@ import {
   parseClubProfileMeta,
   resolveClubLoginCandidates,
 } from '../lib/clubPortalUtils';
+import { resolveAuthenticatedDestination } from '../lib/sessionRouting';
 import { loginFormSchema, formatZodError } from '../lib/validationSchemas';
 import {
-  cachedFetch,
   clearQueryCache,
   setCachedValue,
   setCachedAuthSnapshot,
@@ -44,6 +52,7 @@ import {
 export function LoginPage() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [staySignedIn, setStaySignedIn] = useState(() => getStaySignedInPreference());
   const [loginKeyboardMode, setLoginKeyboardMode] = useState<'all' | 'phone'>('all');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -65,7 +74,7 @@ export function LoginPage() {
       }
     } catch {}
 
-    // Check if user already has a valid active session so they can resume in 1 click or switch accounts
+    // Check if user already has a valid active session so they can resume automatically or in 1 click
     let cancelled = false;
     (async () => {
       try {
@@ -73,69 +82,26 @@ export function LoginPage() {
           data: { session },
         } = await supabase.auth.getSession();
         if (cancelled || !session?.user) return;
-        const sessEmail = stripInvisibleChars(session.user.email || '').toLowerCase();
-        if (isPatientSyntheticEmail(sessEmail)) {
-          const phone = extractPhoneFromPatientAuthEmail(sessEmail);
-          if (!cancelled) {
-            setExistingSessionBanner({
-              label: phone || sessEmail,
-              roleLabel: 'Espace Patient',
-              targetHash: 'espace-patient',
-            });
+
+        const resolved = await resolveAuthenticatedDestination(session);
+        if (cancelled) return;
+
+        if (resolved.status === 'ok') {
+          if (getStaySignedInPreference()) {
+            window.location.hash = resolved.targetHash;
+            return;
           }
-          return;
-        }
-
-        const profile = await cachedFetch(
-          `auth_guard:profile:${session.user.id}:${sessEmail}`,
-          () =>
-            resolveOrBindCollaboratorSession(supabase, {
-              id: session.user.id,
-              email: sessEmail,
-            }),
-          { ttlMs: 45_000, tags: ['auth_guard', 'team_profiles'] }
-        );
-        if (cancelled || !profile || profile.__blocked || profile.__transientError) return;
-
-        if (isClubSyntheticEmail(sessEmail) || isClubProfile(profile)) {
-          const clubMeta = parseClubProfileMeta(profile);
-          if (!cancelled && !clubMeta?.revoked) {
-            setExistingSessionBanner({
-              label: clubMeta?.clubName || clubMeta?.loginId || sessEmail,
-              roleLabel: 'Espace Club',
-              targetHash: 'espace-club',
-            });
-          }
-          return;
-        }
-
-        const parsed = parseCollaboratorProfile(profile, [], session.user);
-        const effRole = isPrimaryAdminEmail(sessEmail) ? 'admin' : parsed.role;
-        const roleLabel =
-          effRole === 'admin'
-            ? 'Administrateur'
-            : effRole === 'secretaire'
-            ? 'Secrétaire'
-            : effRole === 'therapeute'
-            ? 'Thérapeute'
-            : 'Patient';
-        const targetHash =
-          effRole === 'admin'
-            ? 'dashboard'
-            : effRole === 'patient'
-            ? 'espace-patient'
-            : parsed.permissions.includes('agenda')
-            ? 'agenda'
-            : parsed.permissions.includes('patients')
-            ? 'patients'
-            : 'agenda';
-
-        if (!cancelled) {
           setExistingSessionBanner({
-            label: parsed.name || parsed.email || sessEmail,
-            roleLabel,
-            targetHash,
+            label: resolved.label,
+            roleLabel: resolved.roleLabel,
+            targetHash: resolved.targetHash,
           });
+        } else if (resolved.status === 'blocked') {
+          clearQueryCache();
+          resetPreloadSchedule();
+          clearStoredAuthSession();
+          await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+          if (!cancelled) setError(resolved.reason);
         }
       } catch {}
     })();
@@ -324,12 +290,12 @@ export function LoginPage() {
         }
       }
 
+      // Persist the user's "Rester connecté(e)" preference before initiating sign-in
+      setStaySignedInPreference(staySignedIn);
+
       // Clear any stale/expired session & client cache before initiating fresh sign-in
       clearQueryCache();
-      let hadStoredSession = false;
-      try {
-        hadStoredSession = Boolean(localStorage.getItem('sb-tcoetmkdirgvweqvrdzn-auth-token'));
-      } catch {}
+      const hadStoredSession = hasStoredAuthSession();
       clearStoredAuthSession();
       if (hadStoredSession) {
         await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
@@ -729,6 +695,40 @@ export function LoginPage() {
                   </div>
                 </div>
               </div>
+
+              <label className="flex items-start gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 cursor-pointer select-none hover:bg-slate-100/70 transition-colors">
+                <span className="relative flex items-center justify-center mt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={staySignedIn}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setStaySignedIn(next);
+                      setStaySignedInPreference(next);
+                    }}
+                    className="sr-only"
+                  />
+                  <span
+                    className={`h-5 w-5 rounded-md border flex items-center justify-center transition-colors ${
+                      staySignedIn
+                        ? 'bg-mint-600 border-mint-600 text-white'
+                        : 'bg-white border-slate-300 text-transparent'
+                    }`}
+                  >
+                    <Check className="h-3.5 w-3.5 stroke-[3]" />
+                  </span>
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs sm:text-sm font-semibold text-slate-800">
+                    Rester connecté(e)
+                  </span>
+                  <span className="block text-[11px] text-slate-500 leading-snug">
+                    {staySignedIn
+                      ? 'Votre session reste active même après fermeture du navigateur.'
+                      : 'Session temporaire : déconnexion automatique à la fermeture.'}
+                  </span>
+                </span>
+              </label>
 
               <Button
                 type="submit"

@@ -26,14 +26,19 @@ const LoginPage = lazy(() => loadLoginPage().then((m) => ({ default: m.LoginPage
 const Settings = lazy(() => loadSettings().then((m) => ({ default: m.Settings })));
 const Finance = lazy(() => loadFinance().then((m) => ({ default: m.Finance })));
 import { AppointmentNotificationsProvider } from './contexts/AppointmentNotificationsContext';
-import { supabase, clearStoredAuthSession } from './lib/supabaseClient';
+import {
+  supabase,
+  clearStoredAuthSession,
+  getStaySignedInPreference,
+  hasStoredAuthSession,
+} from './lib/supabaseClient';
 import {
   resolveOrBindCollaboratorSession,
   isPrimaryAdminEmail,
-  isEmailBlocked,
 } from './lib/teamUtils';
 import { isPatientSyntheticEmail } from './lib/patientAuthUtils';
-import { isClubSyntheticEmail, isRevokedClubProfile } from './lib/clubPortalUtils';
+import { isClubSyntheticEmail } from './lib/clubPortalUtils';
+import { resolveAuthenticatedDestination } from './lib/sessionRouting';
 import { SELECT_PATIENT_EVENT, SelectPatientEventDetail } from './lib/patientNavigation';
 import { passwordChangeSchema, formatZodError } from './lib/validationSchemas';
 import { Lock, Eye, EyeOff, CheckCircle, AlertCircle, Activity } from 'lucide-react';
@@ -41,8 +46,26 @@ import { Card, CardContent } from './components/ui/card';
 import { Button } from './components/ui/button';
 import { OfflineIndicator } from './components/pwa/OfflineIndicator';
 
+function shouldAutoResumeOnHash(rawHash: string): boolean {
+  if (typeof window === 'undefined') return false;
+  if (rawHash.includes('type=recovery') || rawHash.startsWith('access_token=')) {
+    return false;
+  }
+  if (!hasStoredAuthSession()) return false;
+  return rawHash === '' || (rawHash === 'login' && getStaySignedInPreference());
+}
+
 export default function App() {
-  const [currentRoute, setCurrentRoute] = useState('login');
+  const [currentRoute, setCurrentRoute] = useState(() => {
+    if (typeof window === 'undefined') return 'login';
+    const raw = window.location.hash.replace(/^#/, '');
+    return raw || 'login';
+  });
+  const [resolvingSession, setResolvingSession] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    const raw = window.location.hash.replace(/^#/, '');
+    return shouldAutoResumeOnHash(raw);
+  });
   const [isRecoveryMode, setIsRecoveryMode] = useState(() =>
     typeof window !== 'undefined' && window.location.hash.includes('type=recovery')
   );
@@ -78,70 +101,72 @@ export default function App() {
   }, [currentRoute]);
 
   useEffect(() => {
+    let cancelled = false;
+
+    const resumeSessionIntoWorkspace = async () => {
+      if (!cancelled) setResolvingSession(true);
+      try {
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+        if (cancelled) return;
+
+        if (!session?.user) {
+          clearStoredAuthSession();
+          setCurrentRoute('login');
+          if (window.location.hash !== '#login') {
+            window.location.hash = 'login';
+          }
+          return;
+        }
+
+        const resolved = await resolveAuthenticatedDestination(session);
+        if (cancelled) return;
+
+        if (resolved.status === 'ok') {
+          setCurrentRoute(resolved.targetHash);
+          window.location.hash = resolved.targetHash;
+          return;
+        }
+
+        if (resolved.status === 'blocked' || resolved.status === 'unauthorized') {
+          if (resolved.status === 'blocked') {
+            try {
+              sessionStorage.setItem('reforme_auth_blocked_msg', resolved.reason);
+            } catch {}
+          }
+          clearStoredAuthSession();
+          await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+          setCurrentRoute('login');
+          window.location.hash = 'login';
+          return;
+        }
+
+        // Transient network issue: keep stored session intact and fallback to login view
+        setCurrentRoute('login');
+      } catch {
+        if (!cancelled) setCurrentRoute('login');
+      } finally {
+        if (!cancelled) setResolvingSession(false);
+      }
+    };
+
     const handleHashChange = () => {
       const rawHash = window.location.hash.replace(/^#/, '');
       if (rawHash.includes('type=recovery')) {
         setIsRecoveryMode(true);
+        setResolvingSession(false);
         return;
       }
 
-      // Handle OAuth / magic-link callback hashes cleanly without routing to a broken hash string
-      if (rawHash.startsWith('access_token=')) {
-        supabase.auth.getSession().then(async ({ data: { session } }) => {
-          if (!session?.user) {
-            window.location.hash = 'login';
-            return;
-          }
-          const userEmail = (session.user.email || '').toLowerCase();
-          if (isClubSyntheticEmail(userEmail)) {
-            const prof = await resolveOrBindCollaboratorSession(supabase, {
-              id: session.user.id,
-              email: userEmail,
-            });
-            if (isRevokedClubProfile(prof)) {
-              clearStoredAuthSession();
-              await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
-              window.location.hash = 'login';
-              return;
-            }
-            window.location.hash = 'espace-club';
-            return;
-          }
-          if (isPatientSyntheticEmail(userEmail)) {
-            window.location.hash = 'espace-patient';
-            return;
-          }
-          if (userEmail && !isPrimaryAdminEmail(userEmail)) {
-            const blocked = await isEmailBlocked(supabase, userEmail);
-            if (blocked) {
-              clearStoredAuthSession();
-              await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
-              window.location.hash = 'login';
-              return;
-            }
-          }
-          const prof = await resolveOrBindCollaboratorSession(supabase, {
-            id: session.user.id,
-            email: userEmail,
-          });
-          if (prof?.__blocked || isRevokedClubProfile(prof)) {
-            clearStoredAuthSession();
-            await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
-            window.location.hash = 'login';
-            return;
-          }
-          if (prof?.role === 'admin' || isPrimaryAdminEmail(userEmail)) {
-            window.location.hash = 'dashboard';
-          } else if (prof?.role === 'therapeute' || prof?.role === 'secretaire') {
-            window.location.hash = 'agenda';
-          } else {
-            window.location.hash = 'login';
-          }
-        });
+      // Handle OAuth / magic-link callback hashes or persisted session resumption cleanly
+      if (rawHash.startsWith('access_token=') || shouldAutoResumeOnHash(rawHash)) {
+        void resumeSessionIntoWorkspace();
         return;
       }
 
       const hash = rawHash || 'login';
+      setResolvingSession(false);
       setCurrentRoute(hash);
       if (hash === 'patient-detail') {
         try {
@@ -166,6 +191,7 @@ export default function App() {
     const { data: authSub } = supabase.auth.onAuthStateChange((event) => {
       if (event === 'PASSWORD_RECOVERY') {
         setIsRecoveryMode(true);
+        setResolvingSession(false);
       }
     });
 
@@ -174,6 +200,7 @@ export default function App() {
     handleHashChange();
 
     return () => {
+      cancelled = true;
       window.removeEventListener('hashchange', handleHashChange);
       window.removeEventListener(SELECT_PATIENT_EVENT, handleSelectPatientEvent);
       authSub.subscription.unsubscribe();
@@ -408,6 +435,18 @@ export default function App() {
       <p className="text-sm text-slate-500 font-medium">Chargement...</p>
     </div>
   );
+
+  if (resolvingSession) {
+    return (
+      <>
+        <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-8">
+          <Activity className="h-9 w-9 text-mint-500 animate-pulse mb-3" />
+          <p className="text-sm text-slate-600 font-semibold">Reconnexion à votre espace...</p>
+        </div>
+        <OfflineIndicator />
+      </>
+    );
+  }
 
   if (currentRoute === 'login') {
     return (

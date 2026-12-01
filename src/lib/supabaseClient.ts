@@ -6,16 +6,84 @@ export const supabaseAnonKey =
   (import.meta.env.VITE_SUPABASE_ANON_KEY || 'sb_publishable_4auIo4JL0y9_1eYR0ZiRnw_zkH6iQGJ').trim();
 
 const AUTH_STORAGE_KEY = 'sb-tcoetmkdirgvweqvrdzn-auth-token';
+const STAY_SIGNED_IN_KEY = 'reforme_stay_signed_in';
+
+export function getStaySignedInPreference(): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return true;
+  try {
+    return window.localStorage.getItem(STAY_SIGNED_IN_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+export function setStaySignedInPreference(staySignedIn: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage?.setItem(STAY_SIGNED_IN_KEY, staySignedIn ? '1' : '0');
+  } catch {
+    // Ignore storage quota errors
+  }
+
+  // When disabling persistent login, ensure no auth tokens remain in localStorage
+  if (!staySignedIn) {
+    try {
+      window.localStorage?.removeItem(AUTH_STORAGE_KEY);
+      window.localStorage?.removeItem(`${AUTH_STORAGE_KEY}-user`);
+      window.localStorage?.removeItem(`${AUTH_STORAGE_KEY}-code-verifier`);
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+}
+
+export function hasStoredAuthSession(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (getStaySignedInPreference()) {
+      return Boolean(
+        window.localStorage?.getItem(AUTH_STORAGE_KEY) ||
+          window.sessionStorage?.getItem(AUTH_STORAGE_KEY)
+      );
+    }
+    return Boolean(window.sessionStorage?.getItem(AUTH_STORAGE_KEY));
+  } catch {
+    return false;
+  }
+}
 
 export function clearStoredAuthSession() {
-  if (typeof window === 'undefined' || !window.localStorage) return;
-  try {
-    window.localStorage.removeItem(AUTH_STORAGE_KEY);
-    window.localStorage.removeItem(`${AUTH_STORAGE_KEY}-user`);
-    window.localStorage.removeItem(`${AUTH_STORAGE_KEY}-code-verifier`);
-  } catch {
-    // Ignore storage access errors
+  if (typeof window === 'undefined') return;
+  const keys = [
+    AUTH_STORAGE_KEY,
+    `${AUTH_STORAGE_KEY}-user`,
+    `${AUTH_STORAGE_KEY}-code-verifier`,
+  ];
+  for (const k of keys) {
+    try {
+      window.localStorage?.removeItem(k);
+    } catch {
+      // Ignore storage access errors
+    }
+    try {
+      window.sessionStorage?.removeItem(k);
+    } catch {
+      // Ignore storage access errors
+    }
   }
+}
+
+function getPreferredStorageArea(): Storage | null {
+  if (typeof window === 'undefined') return null;
+  if (getStaySignedInPreference()) {
+    return window.localStorage || window.sessionStorage || null;
+  }
+  return window.sessionStorage || null;
+}
+
+function getFallbackStorageArea(): Storage | null {
+  if (typeof window === 'undefined') return null;
+  return getStaySignedInPreference() ? window.sessionStorage || null : null;
 }
 
 let inFlightStorageRefresh: Promise<string | null> | null = null;
@@ -24,14 +92,20 @@ let inFlightStorageRefresh: Promise<string | null> | null = null;
  * Custom storage adapter that validates and refreshes expired stored sessions
  * before GoTrueClient's internal recovery runs, preventing unhandled
  * `AuthApiError: Invalid Refresh Token: Refresh Token Not Found` console errors
- * when a stale session exists in localStorage.
+ * when a stale session exists in storage, and respects the "Rester connecté" preference
+ * (localStorage when persistent, sessionStorage when temporary).
  */
 const safeAuthStorage = {
   async getItem(key: string): Promise<string | null> {
-    if (typeof window === 'undefined' || !window.localStorage) return null;
+    if (typeof window === 'undefined') return null;
+    const primaryStorage = getPreferredStorageArea();
+    const fallbackStorage = getFallbackStorageArea();
     let raw: string | null = null;
     try {
-      raw = window.localStorage.getItem(key);
+      raw = primaryStorage?.getItem(key) ?? null;
+      if (!raw && fallbackStorage) {
+        raw = fallbackStorage.getItem(key);
+      }
     } catch {
       return null;
     }
@@ -85,7 +159,7 @@ const safeAuthStorage = {
               const nextSession = { ...session, ...refreshed, expires_at: expiresAt };
               const serialized = JSON.stringify(nextSession);
               try {
-                window.localStorage.setItem(key, serialized);
+                getPreferredStorageArea()?.setItem(key, serialized);
               } catch {
                 // Ignore quota errors
               }
@@ -112,18 +186,30 @@ const safeAuthStorage = {
   },
 
   setItem(key: string, value: string): void {
-    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (typeof window === 'undefined') return;
+    const persistent = getStaySignedInPreference();
     try {
-      window.localStorage.setItem(key, value);
+      if (persistent) {
+        window.localStorage?.setItem(key, value);
+        window.sessionStorage?.removeItem(key);
+      } else {
+        window.sessionStorage?.setItem(key, value);
+        window.localStorage?.removeItem(key);
+      }
     } catch {
       // Ignore storage quota errors
     }
   },
 
   removeItem(key: string): void {
-    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (typeof window === 'undefined') return;
     try {
-      window.localStorage.removeItem(key);
+      window.localStorage?.removeItem(key);
+    } catch {
+      // Ignore storage errors
+    }
+    try {
+      window.sessionStorage?.removeItem(key);
     } catch {
       // Ignore storage errors
     }
