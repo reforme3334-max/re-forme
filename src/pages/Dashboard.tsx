@@ -9,7 +9,6 @@ import { useAppointmentNotifications } from '../contexts/AppointmentNotification
 import { PatientNameLink } from '../components/patients/PatientNameLink';
 import { openPatientDossier } from '../lib/patientNavigation';
 import { 
-  fetchAllRows, 
   getBillDate, 
   getDateRange, 
   getPreviousDateRange, 
@@ -41,7 +40,16 @@ import {
   syncPatientsBatchBackgroundReminders,
   BackgroundReminderSyncItem,
 } from '../lib/pwaServiceWorker';
-import { cachedFetch, shouldRunFocusRefetch, markRefreshedNow } from '../lib/queryCache';
+import { shouldRunFocusRefetch, markRefreshedNow } from '../lib/queryCache';
+import {
+  fetchClinicPatientsSWR,
+  fetchClinicBillingsSWR,
+  fetchClinicAppointmentsSWR,
+  fetchClinicTreatmentsSWR,
+  fetchClinicTherapistsSWR,
+  hasCachedClinicBundle,
+  invalidateClinicDatasets,
+} from '../lib/clinicDataCache';
 
 // Components
 const StatCard = ({ title, value, icon: Icon, description, colorClass = "text-indigo-600", bgClass = "bg-indigo-50", trend, trendType = "positive" }: any) => {
@@ -84,7 +92,7 @@ const StatCard = ({ title, value, icon: Icon, description, colorClass = "text-in
 
 export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) => void }) {
   const { requests, pendingCount, approveRequest } = useAppointmentNotifications();
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !hasCachedClinicBundle(['patients', 'billings', 'appointments', 'treatments']));
   const [filter, setFilter] = useState('month');
   const [customDate, setCustomDate] = useState(() => getMoroccoTodayStr());
   const [selectedMonths, setSelectedMonths] = useState<string[]>(() => {
@@ -101,15 +109,21 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
   });
 
   useEffect(() => {
-    fetchData();
+    fetchData(false);
 
     const handleFocus = () => {
-      if (shouldRunFocusRefetch('dashboard:focus', 30_000)) {
-        fetchData();
+      if (shouldRunFocusRefetch('dashboard:focus', 45_000)) {
+        fetchData(true);
       }
     };
-    const handlePainEvent = () => fetchData();
-    const handlePathologyEvent = () => fetchData();
+    const handlePainEvent = () => {
+      invalidateClinicDatasets('patients');
+      fetchData(true);
+    };
+    const handlePathologyEvent = () => {
+      invalidateClinicDatasets('patients', 'treatments', 'appointments');
+      fetchData(true);
+    };
     window.addEventListener('focus', handleFocus);
     window.addEventListener('reforme_pain_updated', handlePainEvent);
     window.addEventListener('reforme_pathology_updated', handlePathologyEvent);
@@ -120,82 +134,111 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
     };
   }, []);
 
-  const fetchData = async () => {
+  const mapAppointmentsMetadata = (rawAppointments: any[]) =>
+    (rawAppointments || []).map((app: any) => {
+      const meta = parseAppointmentNoteMetadata(app.notes_seance);
+      return {
+        ...app,
+        therapist_id: meta.therapistId || app.therapist_id,
+        pathology_id: meta.pathologyId,
+        notes_seance: meta.cleanText,
+      };
+    });
+
+  const fetchData = async (forceRefresh = false) => {
     markRefreshedNow('dashboard:focus');
-    setLoading(true);
+    const hasWarmCache = hasCachedClinicBundle(['patients', 'billings', 'appointments', 'treatments']);
+    if (!hasWarmCache && !forceRefresh) {
+      setLoading(true);
+    }
+
     try {
-      const [patients, billings, rawAppointments, treatments, therapists] = await Promise.all([
-        fetchAllRows('patients', 'id, nom, prenom, created_at, pathologie, telephone, email, nombre_seances, has_access, follow_up_status, last_follow_up_date, notes_antecedents'),
-        fetchAllRows('billings', 'id, patient_id, appointment_id, montant, statut, date_facturation, appointments(id, date_heure, statut)', { column: 'date_facturation', ascending: false }),
-        fetchAllRows('appointments', 'id, patient_id, therapist_id, date_heure, statut, notes_seance, created_at', { column: 'date_heure', ascending: false }),
-        fetchAllRows('treatments', 'id, patient_id, motif, nombre_seances_prescrites, date_debut, medecin_prescripteur, statut, created_at', { column: 'created_at', ascending: false }),
-        cachedFetch(
-          'therapists:basic',
-          () => fetchAllRows('therapists', 'id, nom, prenom, specialite', { column: 'nom', ascending: true }),
-          { ttlMs: 120_000, tags: ['therapists'] }
-        )
+      const [patRes, billRes, appRes, treatRes, therRes] = await Promise.all([
+        fetchClinicPatientsSWR({
+          forceRefresh,
+          onRevalidate: (fresh) =>
+            setRawData((prev) => ({ ...prev, patients: fresh || [] })),
+        }),
+        fetchClinicBillingsSWR({
+          forceRefresh,
+          onRevalidate: (fresh) =>
+            setRawData((prev) => ({ ...prev, billings: fresh || [] })),
+        }),
+        fetchClinicAppointmentsSWR({
+          forceRefresh,
+          onRevalidate: (fresh) =>
+            setRawData((prev) => ({ ...prev, appointments: mapAppointmentsMetadata(fresh || []) })),
+        }),
+        fetchClinicTreatmentsSWR({
+          forceRefresh,
+          onRevalidate: (fresh) =>
+            setRawData((prev) => ({ ...prev, treatments: fresh || [] })),
+        }),
+        fetchClinicTherapistsSWR({
+          forceRefresh,
+          onRevalidate: (fresh) =>
+            setRawData((prev) => ({ ...prev, therapists: fresh || [] })),
+        }),
       ]);
 
-      const appointments = (rawAppointments || []).map((app: any) => {
-        const meta = parseAppointmentNoteMetadata(app.notes_seance);
-        return {
-          ...app,
-          therapist_id: meta.therapistId || app.therapist_id,
-          pathology_id: meta.pathologyId,
-          notes_seance: meta.cleanText,
-        };
-      });
+      const patients = patRes.data || [];
+      const billings = billRes.data || [];
+      const appointments = mapAppointmentsMetadata(appRes.data || []);
+      const treatments = treatRes.data || [];
+      const therapists = therRes.data || [];
 
       setRawData({
-        patients: patients || [],
-        billings: billings || [],
-        appointments: appointments || [],
-        treatments: treatments || [],
-        therapists: therapists || []
+        patients,
+        billings,
+        appointments,
+        treatments,
+        therapists,
       });
 
-      // Non-blocking background push reminder schedule sync for patients with upcoming RDVs or push subs
-      try {
-        const nowMs = Date.now();
-        const horizonMs = nowMs + 14 * 24 * 60 * 60 * 1000;
-        const todayStr = getMoroccoTodayStr();
-        const apptsByPatient = new Map<string, any[]>();
-        for (const app of appointments || []) {
-          if (!app?.patient_id || app.statut === 'Annulé' || app.statut === 'Effectué') continue;
-          const tMs = new Date(app.date_heure).getTime();
-          if (isNaN(tMs) || tMs < nowMs - 2 * 60 * 60 * 1000 || tMs > horizonMs) continue;
-          const list = apptsByPatient.get(app.patient_id) || [];
-          list.push(app);
-          apptsByPatient.set(app.patient_id, list);
-        }
+      // Throttle heavy background push reminder sync (at most once every 5 minutes)
+      if (shouldRunFocusRefetch('dashboard:push_sync', 300_000)) {
+        try {
+          const nowMs = Date.now();
+          const horizonMs = nowMs + 14 * 24 * 60 * 60 * 1000;
+          const todayStr = getMoroccoTodayStr();
+          const apptsByPatient = new Map<string, any[]>();
+          for (const app of appointments || []) {
+            if (!app?.patient_id || app.statut === 'Annulé' || app.statut === 'Effectué') continue;
+            const tMs = new Date(app.date_heure).getTime();
+            if (isNaN(tMs) || tMs < nowMs - 2 * 60 * 60 * 1000 || tMs > horizonMs) continue;
+            const list = apptsByPatient.get(app.patient_id) || [];
+            list.push(app);
+            apptsByPatient.set(app.patient_id, list);
+          }
 
-        const itemsToSync: BackgroundReminderSyncItem[] = [];
-        for (const pat of patients || []) {
-          const upcomingForPat = apptsByPatient.get(pat.id) || [];
-          const hasPushMeta =
-            typeof pat.notes_antecedents === 'string' && pat.notes_antecedents.includes('pushSubscriptions');
-          if (upcomingForPat.length === 0 && !hasPushMeta) continue;
+          const itemsToSync: BackgroundReminderSyncItem[] = [];
+          for (const pat of patients || []) {
+            const upcomingForPat = apptsByPatient.get(pat.id) || [];
+            const hasPushMeta =
+              typeof pat.notes_antecedents === 'string' && pat.notes_antecedents.includes('pushSubscriptions');
+            if (upcomingForPat.length === 0 && !hasPushMeta) continue;
 
-          const logs = parsePainLogsFromPatient(pat, pat.id);
-          const evaToday = logs.some((l) => extractPainDayKey(l.date) === todayStr);
-          itemsToSync.push({
-            patientId: pat.id,
-            patientName: `${pat.prenom || ''} ${pat.nom || ''}`.trim() || 'Patient',
-            evaLoggedDate: evaToday ? todayStr : undefined,
-            appointments: upcomingForPat.map((a: any) => ({
-              id: a.id,
-              date_heure: a.date_heure,
-              statut: a.statut,
-              motif: a.notes_seance,
-            })),
-          });
-          if (itemsToSync.length >= 150) break;
+            const logs = parsePainLogsFromPatient(pat, pat.id);
+            const evaToday = logs.some((l) => extractPainDayKey(l.date) === todayStr);
+            itemsToSync.push({
+              patientId: pat.id,
+              patientName: `${pat.prenom || ''} ${pat.nom || ''}`.trim() || 'Patient',
+              evaLoggedDate: evaToday ? todayStr : undefined,
+              appointments: upcomingForPat.map((a: any) => ({
+                id: a.id,
+                date_heure: a.date_heure,
+                statut: a.statut,
+                motif: a.notes_seance,
+              })),
+            });
+            if (itemsToSync.length >= 150) break;
+          }
+          if (itemsToSync.length > 0) {
+            void syncPatientsBatchBackgroundReminders(itemsToSync);
+          }
+        } catch {
+          // Non-blocking sync
         }
-        if (itemsToSync.length > 0) {
-          void syncPatientsBatchBackgroundReminders(itemsToSync);
-        }
-      } catch {
-        // Non-blocking sync
       }
     } catch (err) {
       console.error('Unexpected error in fetchData:', err);

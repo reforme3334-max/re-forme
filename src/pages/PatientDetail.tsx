@@ -5,7 +5,12 @@ import { Button } from '../components/ui/button';
 import { Badge } from '../components/ui/badge';
 import { Modal } from '../components/ui/modal';
 import { supabase, supabaseUrl, supabaseAnonKey } from '../lib/supabaseClient';
-import { cachedFetch } from '../lib/queryCache';
+import { cachedFetch, getCachedAuthSnapshot } from '../lib/queryCache';
+import {
+  fetchClinicTherapistsSWR,
+  fetchClinicMotifsSWR,
+  invalidateClinicDatasets,
+} from '../lib/clinicDataCache';
 import { PainEvolutionChart } from '../components/patients/PainEvolutionChart';
 import { parseYouTubeUrl, parseExercisesFromPatient, saveExercisesForPatient, parsePainLogsFromPatient, savePainLogsForPatient, ExerciseItem, PainLogItem } from '../lib/exercisesService';
 import { getMoroccoNow, getMoroccoTodayStr, parseClinicDate, toClinicIsoString } from '../lib/timeUtils';
@@ -218,6 +223,11 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
   const [isDocTemplateModalOpen, setIsDocTemplateModalOpen] = useState(false);
 
   useEffect(() => {
+    const snap = getCachedAuthSnapshot();
+    if (snap) {
+      setIsAdmin(snap.role === 'admin' || isPrimaryAdminEmail(snap.email));
+      setCanEditSessionCount(canManageSessionCounts(snap.role, snap.email) || isPrimaryAdminEmail(snap.email));
+    }
     const loadRoleAndTemplates = async () => {
       try {
         const [{ data: { session } }, loadedTemplates, loadedRefs] = await Promise.all([
@@ -228,12 +238,18 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
         setDocTemplates(loadedTemplates);
         setCustomInvoiceRefs(loadedRefs);
         if (session) {
-          const profile = await resolveOrBindCollaboratorSession(supabase, {
-            id: session.user.id,
-            email: session.user.email,
-          });
-          setIsAdmin(profile?.role === 'admin' || isPrimaryAdminEmail(session.user.email));
-          setCanEditSessionCount(canManageSessionCounts(profile?.role, session.user.email));
+          const sessEmail = (session.user.email || '').trim().toLowerCase();
+          const profile = await cachedFetch(
+            `auth_guard:profile:${session.user.id}:${sessEmail}`,
+            () =>
+              resolveOrBindCollaboratorSession(supabase, {
+                id: session.user.id,
+                email: sessEmail,
+              }),
+            { ttlMs: 45_000, tags: ['auth_guard', 'team_profiles'] }
+          );
+          setIsAdmin(profile?.role === 'admin' || isPrimaryAdminEmail(sessEmail));
+          setCanEditSessionCount(canManageSessionCounts(profile?.role, sessEmail));
         }
       } catch (err) {
         console.warn('Could not determine user role or templates in PatientDetail:', err);
@@ -427,22 +443,8 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
         .select('id, patient_id, motif, nombre_seances_prescrites, date_debut, medecin_prescripteur, statut, created_at')
         .eq('patient_id', patientId)
         .order('created_at', { ascending: false }),
-      cachedFetch(
-        'seance_motifs:all',
-        async () => {
-          const { data } = await supabase.from('seance_motifs').select('nom');
-          return data || [];
-        },
-        { ttlMs: 120_000, tags: ['motifs'] }
-      ),
-      cachedFetch(
-        'therapists:id_nom_prenom',
-        async () => {
-          const { data } = await supabase.from('therapists').select('id, nom, prenom').order('nom');
-          return data || [];
-        },
-        { ttlMs: 120_000, tags: ['therapists'] }
-      ),
+      fetchClinicMotifsSWR(),
+      fetchClinicTherapistsSWR(),
       fetchPartnerClubs(supabase, patientData ? [patientData] : []),
     ]);
 
@@ -468,16 +470,16 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       setTreatments(treatmentRes.data);
     }
 
-    if (motifsRes) {
-      const dbMotifs = motifsRes.map((m: any) => m.nom);
+    if (motifsRes?.data) {
+      const dbMotifs = motifsRes.data.map((m: any) => m.nom);
       const allMotifs = Array.from(new Set([...MOTIFS_SEANCE, ...dbMotifs]));
       setMotifs(allMotifs);
     } else {
       setMotifs(MOTIFS_SEANCE);
     }
 
-    if (therRes) {
-      setTherapists(therRes);
+    if (therRes?.data) {
+      setTherapists(therRes.data);
     }
 
     setPartnerClubs(loadedClubs);
@@ -491,6 +493,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       if (!motifs.some(m => m.toLowerCase() === part.toLowerCase())) {
         const { error } = await supabase.from('seance_motifs').insert([{ nom: part }]);
         if (!error) {
+          invalidateClinicDatasets('motifs');
           setMotifs(prev => [...prev, part]);
         }
       }
@@ -1044,6 +1047,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
         }
       }
 
+      invalidateClinicDatasets('patients', 'treatments');
       setEditPatientMessage({ type: 'success', text: 'Patient modifié avec succès' });
       const updatedPatient = { ...patient, ...updatePayload };
       setPatient(updatedPatient);
@@ -1311,6 +1315,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       .eq('id', appointmentToDelete);
 
     if (!error) {
+      invalidateClinicDatasets('appointments', 'billings');
       setAppointments(appointments.filter(app => app.id !== appointmentToDelete));
       setBillings(billings.filter(b => b.appointment_id !== appointmentToDelete));
       setIsDeleteModalOpen(false);
@@ -1337,6 +1342,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       .eq('id', billingToDelete);
 
     if (!error) {
+      invalidateClinicDatasets('billings');
       setBillings(billings.filter(b => b.id !== billingToDelete));
       setIsDeleteBillingModalOpen(false);
       setBillingToDelete(null);
@@ -1411,6 +1417,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
           .eq('id', linkedAppId);
       }
 
+      invalidateClinicDatasets('billings', 'appointments');
       await fetchPatientDetails();
       setIsEditBillingModalOpen(false);
       setBillingToEdit(null);
@@ -1443,6 +1450,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
         
       if (error) throw error;
       
+      invalidateClinicDatasets('patients', 'appointments', 'treatments', 'billings');
       setIsDeletePatientModalOpen(false);
       // Navigate back to patients list
       window.location.hash = 'patients';
@@ -1489,7 +1497,8 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
         }
       }
       
-      // 3. Refresh patient details
+      // 3. Refresh patient details & invalidate global cache
+      invalidateClinicDatasets('billings', 'appointments');
       await fetchPatientDetails();
     } catch (error: any) {
       console.error("Settle error:", error);
@@ -1564,6 +1573,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
     if (error) {
       setNewAppointmentMessage({ type: 'error', text: error.message });
     } else {
+      invalidateClinicDatasets('appointments');
       setNewAppointmentMessage({ type: 'success', text: 'Rendez-vous ajouté avec succès' });
       fetchPatientDetails();
       setTimeout(() => {

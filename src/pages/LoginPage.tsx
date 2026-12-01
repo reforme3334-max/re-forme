@@ -29,7 +29,13 @@ import {
   resolveClubLoginCandidates,
 } from '../lib/clubPortalUtils';
 import { loginFormSchema, formatZodError } from '../lib/validationSchemas';
-import { clearQueryCache } from '../lib/queryCache';
+import {
+  cachedFetch,
+  clearQueryCache,
+  setCachedValue,
+  setCachedAuthSnapshot,
+} from '../lib/queryCache';
+import { preloadRouteChunk } from '../App';
 
 export function LoginPage() {
   const [email, setEmail] = useState('');
@@ -76,10 +82,15 @@ export function LoginPage() {
           return;
         }
 
-        const profile = await resolveOrBindCollaboratorSession(supabase, {
-          id: session.user.id,
-          email: sessEmail,
-        });
+        const profile = await cachedFetch(
+          `auth_guard:profile:${session.user.id}:${sessEmail}`,
+          () =>
+            resolveOrBindCollaboratorSession(supabase, {
+              id: session.user.id,
+              email: sessEmail,
+            }),
+          { ttlMs: 45_000, tags: ['auth_guard', 'team_profiles'] }
+        );
         if (cancelled || !profile || profile.__blocked || profile.__transientError) return;
 
         if (isClubSyntheticEmail(sessEmail) || isClubProfile(profile)) {
@@ -220,63 +231,80 @@ export function LoginPage() {
 
       const isAdminShorthand = rawIdentifier.toLowerCase() === 'admin';
       const isEmailInput = isAdminShorthand || rawIdentifier.includes('@');
+      const displayEmailForCheck = isEmailInput
+        ? isAdminShorthand
+          ? 'admin@reforme.com'
+          : rawIdentifier.toLowerCase()
+        : '';
+      const isPrimaryAdmin = Boolean(displayEmailForCheck && isPrimaryAdminEmail(displayEmailForCheck));
 
       let candidateEmails: string[] = [];
-      let displayEmailForCheck = '';
       let isPatientAccount = false;
       let isClubCandidate = false;
       let matchedClubNameFromLookup = '';
 
-      // Check if this identifier matches a Partner Club account (supports both short codes like `club.husa` and emails like `direction@husa.ma`)
-      if (!isAdminShorthand && !isPrimaryAdminEmail(rawIdentifier.toLowerCase())) {
-        const clubRes = await resolveClubLoginCandidates(supabase, rawIdentifier);
-        if (clubRes.revoked) {
-          clearStoredAuthSession();
-          await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
-          throw new Error(
-            "L'accès au portail de ce club a été désactivé par l'administration du cabinet."
-          );
-        }
-        if (clubRes.candidateEmails.length > 0) {
-          isClubCandidate = true;
-          matchedClubNameFromLookup = clubRes.matchedClubName;
-          candidateEmails.push(...clubRes.candidateEmails);
-        }
+      const isPatientSyntax = Boolean(isEmailInput && isPatientSyntheticEmail(displayEmailForCheck));
+      const isClubDirect = Boolean(isEmailInput && isClubSyntheticEmail(displayEmailForCheck));
+
+      // Run pre-login RPC lookups in parallel instead of sequentially (~3x faster pre-login check)
+      const shouldCheckClub = !isAdminShorthand && !isPrimaryAdmin && !isPatientSyntax;
+      const shouldCheckBlocked = Boolean(
+        isEmailInput && !isPatientSyntax && !isClubDirect && !isPrimaryAdmin
+      );
+
+      const extractedPatPhone = isPatientSyntax
+        ? extractPhoneFromPatientAuthEmail(displayEmailForCheck)
+        : '';
+
+      const [clubRes, blockedRes, secondaryCandidates] = await Promise.all([
+        shouldCheckClub
+          ? resolveClubLoginCandidates(supabase, rawIdentifier)
+          : Promise.resolve({ revoked: false, candidateEmails: [] as string[], matchedClubName: '' }),
+        shouldCheckBlocked
+          ? isEmailBlocked(supabase, displayEmailForCheck)
+          : Promise.resolve(false),
+        isEmailInput
+          ? isPatientSyntax
+            ? extractedPatPhone
+              ? resolvePatientLoginCandidates(supabase, extractedPatPhone)
+              : Promise.resolve([displayEmailForCheck])
+            : !isClubDirect
+            ? resolveStaffLoginCandidates(supabase, displayEmailForCheck)
+            : Promise.resolve([displayEmailForCheck])
+          : resolvePatientLoginCandidates(supabase, rawIdentifier),
+      ]);
+
+      if (clubRes.revoked) {
+        clearStoredAuthSession();
+        await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+        throw new Error(
+          "L'accès au portail de ce club a été désactivé par l'administration du cabinet."
+        );
+      }
+
+      if (clubRes.candidateEmails.length > 0) {
+        isClubCandidate = true;
+        matchedClubNameFromLookup = clubRes.matchedClubName;
+        candidateEmails.push(...clubRes.candidateEmails);
+      }
+
+      if (blockedRes && !isClubCandidate) {
+        clearStoredAuthSession();
+        await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+        throw new Error("Accès bloqué : ce compte a été désactivé par l'administrateur du cabinet.");
       }
 
       if (isEmailInput) {
-        displayEmailForCheck = isAdminShorthand ? 'admin@reforme.com' : rawIdentifier.toLowerCase();
-        isPatientAccount = isPatientSyntheticEmail(displayEmailForCheck);
-        const isClubDirect = isClubSyntheticEmail(displayEmailForCheck);
-
-        if (
-          !isPatientAccount &&
-          !isClubDirect &&
-          !isClubCandidate &&
-          !isPrimaryAdminEmail(displayEmailForCheck)
-        ) {
-          const blocked = await isEmailBlocked(supabase, displayEmailForCheck);
-          if (blocked) {
-            clearStoredAuthSession();
-            await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
-            throw new Error("Accès bloqué : ce compte a été désactivé par l'administrateur du cabinet.");
-          }
-        }
-
-        if (isPatientAccount) {
-          const extractedPhone = extractPhoneFromPatientAuthEmail(displayEmailForCheck);
-          const patCandidates = extractedPhone
-            ? await resolvePatientLoginCandidates(supabase, extractedPhone)
-            : [displayEmailForCheck];
-          for (const c of patCandidates) {
+        isPatientAccount = isPatientSyntax;
+        if (isPatientSyntax) {
+          for (const c of secondaryCandidates) {
             if (!candidateEmails.includes(c)) candidateEmails.push(c);
           }
           if (!candidateEmails.includes(displayEmailForCheck)) {
             candidateEmails.unshift(displayEmailForCheck);
           }
         } else if (!isClubDirect) {
-          const staffCandidates = await resolveStaffLoginCandidates(supabase, displayEmailForCheck);
-          for (const c of staffCandidates) {
+          for (const c of secondaryCandidates) {
             if (!candidateEmails.includes(c)) candidateEmails.push(c);
           }
         } else if (!candidateEmails.includes(displayEmailForCheck)) {
@@ -284,7 +312,7 @@ export function LoginPage() {
         }
       } else if (!isClubCandidate) {
         isPatientAccount = true;
-        candidateEmails = await resolvePatientLoginCandidates(supabase, rawIdentifier);
+        candidateEmails = secondaryCandidates;
         if (candidateEmails.length === 0) {
           const fallbackDigits = normalizePatientPhone(rawIdentifier) || rawIdentifier.replace(/\s+/g, '');
           candidateEmails = [`${fallbackDigits}@patient.reforme.center`];
@@ -293,8 +321,14 @@ export function LoginPage() {
 
       // Clear any stale/expired session & client cache before initiating fresh sign-in
       clearQueryCache();
+      let hadStoredSession = false;
+      try {
+        hadStoredSession = Boolean(localStorage.getItem('sb-tcoetmkdirgvweqvrdzn-auth-token'));
+      } catch {}
       clearStoredAuthSession();
-      await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+      if (hadStoredSession) {
+        await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+      }
 
       const passwordVariants = [password];
       const trimmedPassword = stripInvisibleChars(password);
@@ -374,7 +408,7 @@ export function LoginPage() {
         throw new Error("Accès révoqué ou profil introuvable. Contactez l'administrateur du cabinet.");
       }
 
-      // 3. Redirection intelligente selon le rôle et les permissions
+      // 3. Pré-remplir le cache & snapshot auth pour transition instantanée (0ms)
       const role = isPrimaryAdminEmail(displayEmailForCheck || effectiveAuthEmail)
         ? 'admin'
         : confirmedClubAccount
@@ -385,7 +419,27 @@ export function LoginPage() {
         ? 'patient'
         : '';
 
+      if (profile && !profile.__transientError) {
+        setCachedValue(
+          `auth_guard:profile:${authenticatedUser.id}:${effectiveAuthEmail}`,
+          profile,
+          45_000,
+          ['auth_guard', 'team_profiles']
+        );
+      }
+
       if (role === 'club') {
+        setCachedAuthSnapshot({
+          userId: authenticatedUser.id,
+          email: effectiveAuthEmail,
+          role: 'club',
+          permissions: [],
+          isClub: true,
+          isPatient: false,
+          blocked: false,
+          verifiedAt: Date.now(),
+        });
+        preloadRouteChunk('espace-club');
         try {
           sessionStorage.removeItem('reforme_portal_patient_phone');
           sessionStorage.removeItem('reforme_portal_patient_id');
@@ -397,6 +451,18 @@ export function LoginPage() {
         } catch {}
         window.location.hash = 'espace-club';
       } else if (role === 'admin') {
+        const parsedAdmin = parseCollaboratorProfile({ ...profile, role: 'admin' }, [], authenticatedUser);
+        setCachedAuthSnapshot({
+          userId: authenticatedUser.id,
+          email: effectiveAuthEmail,
+          role: 'admin',
+          permissions: parsedAdmin.permissions || [],
+          isClub: false,
+          isPatient: false,
+          blocked: false,
+          verifiedAt: Date.now(),
+        });
+        preloadRouteChunk('dashboard');
         try {
           sessionStorage.removeItem('reforme_portal_patient_phone');
           sessionStorage.removeItem('reforme_portal_patient_id');
@@ -421,18 +487,42 @@ export function LoginPage() {
           );
         }
 
+        const parsedStaff = parseCollaboratorProfile({ ...profile, role }, [], authenticatedUser);
+        setCachedAuthSnapshot({
+          userId: authenticatedUser.id,
+          email: effectiveAuthEmail,
+          role,
+          permissions: parsedStaff.permissions || effectivePerms,
+          isClub: false,
+          isPatient: false,
+          blocked: false,
+          verifiedAt: Date.now(),
+        });
+
+        let targetRoute = 'agenda';
         if (effectivePerms.includes('agenda')) {
-          window.location.hash = 'agenda';
+          targetRoute = 'agenda';
         } else if (effectivePerms.includes('patients')) {
-          window.location.hash = 'patients';
+          targetRoute = 'patients';
         } else if (effectivePerms.some((p) => p.startsWith('finance_'))) {
-          window.location.hash = 'finance';
+          targetRoute = 'finance';
         } else if (effectivePerms.includes('settings')) {
-          window.location.hash = 'settings';
-        } else {
-          window.location.hash = 'agenda';
+          targetRoute = 'settings';
         }
+        preloadRouteChunk(targetRoute);
+        window.location.hash = targetRoute;
       } else if (role === 'patient') {
+        setCachedAuthSnapshot({
+          userId: authenticatedUser.id,
+          email: effectiveAuthEmail,
+          role: 'patient',
+          permissions: [],
+          isClub: false,
+          isPatient: true,
+          blocked: false,
+          verifiedAt: Date.now(),
+        });
+        preloadRouteChunk('espace-patient');
         try {
           const patientMeta = parsePatientProfileAuthMeta(profile);
           if (patientMeta?.patientId) {

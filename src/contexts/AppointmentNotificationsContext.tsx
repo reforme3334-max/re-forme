@@ -8,6 +8,8 @@ import {
   syncExistingStaffPushSubscription,
   syncPatientBackgroundReminders,
 } from '../lib/pwaServiceWorker';
+import { shouldRunFocusRefetch } from '../lib/queryCache';
+import { invalidateClinicDatasets } from '../lib/clinicDataCache';
 
 export interface AppointmentRequest {
   id: string;
@@ -201,21 +203,26 @@ export function AppointmentNotificationsProvider({ children }: { children: React
   }, [soundEnabled]);
 
   useEffect(() => {
-    void syncExistingStaffPushSubscription();
+    if (shouldRunFocusRefetch('push:staff_sync', 300_000)) {
+      void syncExistingStaffPushSubscription();
+    }
   }, []);
 
   useEffect(() => {
     fetchRequests();
 
-    // Polling every 15 seconds when tab is visible
+    // Poll every 45 seconds when tab is visible
     const interval = setInterval(() => {
       if (typeof document === 'undefined' || !document.hidden) {
         fetchRequests();
       }
-    }, 15000);
+    }, 45000);
 
     const handleVisibilityOrOnline = () => {
-      if (typeof document === 'undefined' || !document.hidden) {
+      if (
+        (typeof document === 'undefined' || !document.hidden) &&
+        shouldRunFocusRefetch('notif_requests:poll', 20_000)
+      ) {
         fetchRequests();
       }
     };
@@ -261,6 +268,8 @@ export function AppointmentNotificationsProvider({ children }: { children: React
         .eq('id', request.id);
 
       if (error) throw error;
+
+      invalidateClinicDatasets('appointments', 'patients');
 
       // Update local state immediately
       setRequests(prev => prev.filter(r => r.id !== request.id));
@@ -330,6 +339,8 @@ export function AppointmentNotificationsProvider({ children }: { children: React
         .eq('id', request.id);
 
       if (error) throw error;
+
+      invalidateClinicDatasets('appointments', 'patients');
 
       setRequests(prev => prev.filter(r => r.id !== request.id));
       prevCountRef.current = Math.max(0, prevCountRef.current - 1);

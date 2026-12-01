@@ -21,6 +21,7 @@ import {
   NewScheduledSessionInput,
 } from '../../lib/pathologyUtils';
 import { supabase } from '../../lib/supabaseClient';
+import { invalidateClinicDatasets } from '../../lib/clinicDataCache';
 import {
   pathologyFormSchema,
   appointmentRequestSchema,
@@ -216,6 +217,8 @@ export function NewPathologyModal({
         setSaving(false);
         return;
       }
+
+      invalidateClinicDatasets('patients', 'treatments', 'appointments', 'motifs');
 
       const sessionsText =
         result.createdAppointmentsCount && result.createdAppointmentsCount > 0

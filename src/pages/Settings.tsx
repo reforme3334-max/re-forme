@@ -50,6 +50,7 @@ import {
 import { z } from 'zod';
 import { therapistSchema, collaboratorSchema, formatZodError } from '../lib/validationSchemas';
 import { revalidateCacheTag } from '../lib/queryCache';
+import { invalidateClinicDatasets } from '../lib/clinicDataCache';
 
 export function Settings() {
   const [activeTab, setActiveTab] = useState<'equipe' | 'praticiens' | 'create' | 'documents' | 'import'>(() => {
@@ -1244,6 +1245,7 @@ export function Settings() {
             }
           }
 
+          invalidateClinicDatasets('appointments', 'billings');
           setImportMessage({
             type: 'success',
             text: `${newAppointments.length} séances importées avec succès (et ${totalBillings} règlements) ! ${
@@ -1310,6 +1312,7 @@ export function Settings() {
         deletedCount += batch.length;
       }
 
+      invalidateClinicDatasets('appointments');
       setDedupMessage({
         type: 'success',
         text: `${deletedCount} séance(s) en doublon supprimée(s) avec succès !`,

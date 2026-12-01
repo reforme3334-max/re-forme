@@ -1,7 +1,21 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { supabase, supabaseUrl, supabaseAnonKey } from '@/lib/supabaseClient';
-import { fetchAllRows } from '@/lib/financeUtils';
-import { cachedFetch, shouldRunFocusRefetch, markRefreshedNow } from '@/lib/queryCache';
+import {
+  cachedFetch,
+  getCachedAuthSnapshot,
+  shouldRunFocusRefetch,
+  markRefreshedNow,
+} from '@/lib/queryCache';
+import {
+  fetchClinicPatientsSWR,
+  fetchClinicAppointmentsSWR,
+  fetchClinicTreatmentsSWR,
+  fetchClinicBillingsSWR,
+  fetchClinicTherapistsSWR,
+  fetchClinicMotifsSWR,
+  hasCachedClinicBundle,
+  invalidateClinicDatasets,
+} from '@/lib/clinicDataCache';
 import { getMoroccoNow, getMoroccoTodayStr, parseClinicDate } from '@/lib/timeUtils';
 import { normalizePatientPhone, provisionOrResetPatientAccess } from '@/lib/patientAuthUtils';
 import {
@@ -15,7 +29,7 @@ import {
   upsertPartnerClub,
   removePartnerClub,
 } from '@/lib/mutuelleUtils';
-import { resolveOrBindCollaboratorSession, canManageSessionCounts } from '@/lib/teamUtils';
+import { resolveOrBindCollaboratorSession, canManageSessionCounts, isPrimaryAdminEmail } from '@/lib/teamUtils';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -144,7 +158,10 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
   const [savingMutuelle, setSavingMutuelle] = useState(false);
 
   // Quick Prescribed Sessions (`nombre_seances`) Edit Modal state (Admin & Secrétaire ONLY)
-  const [canEditSessionCount, setCanEditSessionCount] = useState(false);
+  const [canEditSessionCount, setCanEditSessionCount] = useState(() => {
+    const snap = getCachedAuthSnapshot();
+    return Boolean(snap && (canManageSessionCounts(snap.role, snap.email) || isPrimaryAdminEmail(snap.email)));
+  });
   const [patientForSeances, setPatientForSeances] = useState<Patient | null>(null);
   const [seancesModalValue, setSeancesModalValue] = useState<string>('10');
   const [savingSeancesModal, setSavingSeancesModal] = useState(false);
@@ -237,6 +254,7 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
         localStorage.setItem('reforme_preview_patient_id', patientForAccess.id);
       } catch {}
 
+      invalidateClinicDatasets('patients');
       const normTarget = result.canonicalPhone;
       setPatients((prev) =>
         prev.map((p) => {
@@ -270,24 +288,36 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
   const [patientsPage, setPatientsPage] = useState(1);
 
   useEffect(() => {
-    fetchPatients();
+    fetchPatients(false);
     supabase.auth.getSession().then(async ({ data: { session } }) => {
       if (session?.user) {
-        const profile = await resolveOrBindCollaboratorSession(supabase, {
-          id: session.user.id,
-          email: session.user.email,
-        });
-        setCanEditSessionCount(canManageSessionCounts(profile?.role, session.user.email));
+        const sessEmail = (session.user.email || '').trim().toLowerCase();
+        const profile = await cachedFetch(
+          `auth_guard:profile:${session.user.id}:${sessEmail}`,
+          () =>
+            resolveOrBindCollaboratorSession(supabase, {
+              id: session.user.id,
+              email: sessEmail,
+            }),
+          { ttlMs: 45_000, tags: ['auth_guard', 'team_profiles'] }
+        );
+        setCanEditSessionCount(canManageSessionCounts(profile?.role, sessEmail));
       }
     });
 
     const handleFocus = () => {
-      if (shouldRunFocusRefetch('patients:focus', 30_000)) {
-        fetchPatients();
+      if (shouldRunFocusRefetch('patients:focus', 45_000)) {
+        fetchPatients(true);
       }
     };
-    const handlePainEvent = () => fetchPatients();
-    const handlePathologyEvent = () => fetchPatients();
+    const handlePainEvent = () => {
+      invalidateClinicDatasets('patients');
+      fetchPatients(true);
+    };
+    const handlePathologyEvent = () => {
+      invalidateClinicDatasets('patients', 'treatments', 'appointments');
+      fetchPatients(true);
+    };
     window.addEventListener('focus', handleFocus);
     window.addEventListener('reforme_pain_updated', handlePainEvent);
     window.addEventListener('reforme_pathology_updated', handlePathologyEvent);
@@ -301,8 +331,14 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
           schema: 'public',
           table: 'patients'
         },
-        () => {
-          fetchPatients();
+        (payload: any) => {
+          invalidateClinicDatasets('patients');
+          const updatedRow = payload?.new;
+          if (updatedRow?.id) {
+            setPatients((prev) =>
+              prev.map((p) => (p.id === updatedRow.id ? { ...p, ...updatedRow } : p))
+            );
+          }
         }
       )
       .subscribe();
@@ -315,71 +351,76 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
     };
   }, []);
 
-  const fetchPatients = async () => {
+  const applyBillingsMutuelleIds = (billData: any[]) => {
+    const mutIds = new Set<string>();
+    for (const b of billData || []) {
+      if (
+        b?.patient_id &&
+        (b.type_paiement === 'Mutuelle' || b.type_paiement === 'Tiers-payant')
+      ) {
+        mutIds.add(b.patient_id);
+      }
+    }
+    setMutuelleBillingIds(mutIds);
+  };
+
+  const fetchPatients = async (forceRefresh = false) => {
     markRefreshedNow('patients:focus');
-    setFetching(true);
+    const warm = hasCachedClinicBundle(['patients', 'appointments', 'treatments', 'billings']);
+    if (!warm && !forceRefresh) {
+      setFetching(true);
+    }
     setError(null);
 
     try {
-      const patientColumns =
-        'id, nom, prenom, telephone, email, date_naissance, cin, adresse, pathologie, nombre_seances, atcd, forfait_seances, has_access, last_follow_up_date, follow_up_status, notes_antecedents, created_at';
-
-      const loadedPatients = (await fetchAllRows('patients', patientColumns, {
-        column: 'created_at',
-        ascending: false,
-      })) as Patient[];
-
-      setPatients(loadedPatients);
-
-      const [appData, treatData, billData, clubsList, therList, motifsList] = await Promise.all([
-        fetchAllRows('appointments', 'id, patient_id, statut, date_heure, notes_seance, created_at', {
-          column: 'date_heure',
-          ascending: false,
+      const [patRes, appRes, treatRes, billRes, therRes, motifsRes] = await Promise.all([
+        fetchClinicPatientsSWR({
+          forceRefresh,
+          onRevalidate: (fresh) => {
+            const safe = (fresh || []) as Patient[];
+            setPatients(safe);
+            void fetchPartnerClubs(supabase, safe).then(setPartnerClubs);
+          },
         }),
-        fetchAllRows(
-          'treatments',
-          'id, patient_id, motif, statut, nombre_seances_prescrites, date_debut, medecin_prescripteur, created_at'
-        ),
-        fetchAllRows('billings', 'patient_id, type_paiement'),
-        fetchPartnerClubs(supabase, loadedPatients),
-        cachedFetch(
-          'therapists:id_nom_prenom',
-          async () => {
-            const { data } = await supabase.from('therapists').select('id, nom, prenom').order('nom');
-            return data || [];
-          },
-          { ttlMs: 120_000, tags: ['therapists'] }
-        ),
-        cachedFetch(
-          'seance_motifs:all',
-          async () => {
-            const { data } = await supabase.from('seance_motifs').select('nom');
-            return data || [];
-          },
-          { ttlMs: 120_000, tags: ['motifs'] }
-        ),
+        fetchClinicAppointmentsSWR({
+          forceRefresh,
+          onRevalidate: (fresh) => setAppointments(fresh || []),
+        }),
+        fetchClinicTreatmentsSWR({
+          forceRefresh,
+          onRevalidate: (fresh) => setTreatments(fresh || []),
+        }),
+        fetchClinicBillingsSWR({
+          forceRefresh,
+          onRevalidate: (fresh) => applyBillingsMutuelleIds(fresh || []),
+        }),
+        fetchClinicTherapistsSWR({
+          forceRefresh,
+          onRevalidate: (fresh) => setTherapists(fresh || []),
+        }),
+        fetchClinicMotifsSWR({
+          forceRefresh,
+          onRevalidate: (fresh) =>
+            setAvailableMotifs(
+              Array.from(new Set([...STANDARD_MOTIFS, ...(fresh || []).map((m) => m.nom)]))
+            ),
+        }),
       ]);
 
-      setAppointments(appData || []);
-      setTreatments(treatData || []);
-      setPartnerClubs(clubsList);
-      if (therList) setTherapists(therList);
-      if (motifsList) {
+      const loadedPatients = (patRes.data || []) as Patient[];
+      setPatients(loadedPatients);
+      setAppointments(appRes.data || []);
+      setTreatments(treatRes.data || []);
+      applyBillingsMutuelleIds(billRes.data || []);
+      if (therRes.data) setTherapists(therRes.data);
+      if (motifsRes.data) {
         setAvailableMotifs(
-          Array.from(new Set([...STANDARD_MOTIFS, ...motifsList.map((m: any) => m.nom)]))
+          Array.from(new Set([...STANDARD_MOTIFS, ...motifsRes.data.map((m) => m.nom)]))
         );
       }
 
-      const mutIds = new Set<string>();
-      for (const b of billData || []) {
-        if (
-          b?.patient_id &&
-          (b.type_paiement === 'Mutuelle' || b.type_paiement === 'Tiers-payant')
-        ) {
-          mutIds.add(b.patient_id);
-        }
-      }
-      setMutuelleBillingIds(mutIds);
+      const clubsList = await fetchPartnerClubs(supabase, loadedPatients);
+      setPartnerClubs(clubsList);
     } catch (err: any) {
       setError(`Erreur lors du chargement : ${err.message}`);
     } finally {
@@ -436,7 +477,8 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
       if (clubFilter === `club:${clubName}`) {
         setClubFilter('all');
       }
-      await fetchPatients();
+      invalidateClinicDatasets('patients');
+      await fetchPatients(true);
       setClubModalMessage({
         type: 'success',
         text: `Le club « ${clubName} » a été retiré.`,
@@ -524,9 +566,10 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
         })
       );
 
+      invalidateClinicDatasets('patients');
       setSelectedPatientIds(new Set());
       setBulkNewClubName('');
-      await fetchPatients();
+      await fetchPatients(true);
 
       setSuccess(
         detach
@@ -642,8 +685,9 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
           const { error: insertError } = await supabase.from('patients').insert(validPatients);
           if (insertError) throw insertError;
 
+          invalidateClinicDatasets('patients');
           setSuccess(`${validPatients.length} patients importés avec succès !`);
-          fetchPatients();
+          fetchPatients(true);
         } catch (err: any) {
           setError(`Erreur d'importation : ${err.message}`);
         } finally {
@@ -745,7 +789,8 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
         setOrganismeMutuelle('CNOPS');
         setSelectedFormClub('');
         setCustomFormClub('');
-        fetchPatients();
+        invalidateClinicDatasets('patients');
+        fetchPatients(true);
 
         setTimeout(() => setSuccess(null), 3000);
       }
@@ -819,6 +864,7 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
         }
       }
 
+      invalidateClinicDatasets('patients', 'treatments');
       setPatients((prev) =>
         prev.map((p) =>
           p.id === patientForSeances.id
@@ -871,7 +917,8 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
 
       if (updErr) throw updErr;
 
-      await fetchPatients();
+      invalidateClinicDatasets('patients');
+      await fetchPatients(true);
       setIsMutuelleModalOpen(false);
       setPatientForMutuelle(null);
     } catch (err: any) {
@@ -898,10 +945,11 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
 
       if (deleteError) throw deleteError;
 
+      invalidateClinicDatasets('patients', 'appointments', 'treatments', 'billings');
       setSuccess(`Le patient ${patientToDelete.nom} ${patientToDelete.prenom} a été supprimé avec succès.`);
       setIsDeleteModalOpen(false);
       setPatientToDelete(null);
-      fetchPatients();
+      fetchPatients(true);
 
       setTimeout(() => setSuccess(null), 3000);
     } catch (err: any) {
@@ -2778,7 +2826,10 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
         therapists={therapists}
         availableMotifs={availableMotifs}
         canEditSessionCount={canEditSessionCount}
-        onSuccess={fetchPatients}
+        onSuccess={() => {
+          invalidateClinicDatasets('patients', 'treatments', 'appointments', 'motifs');
+          return fetchPatients(true);
+        }}
       />
     </div>
   );

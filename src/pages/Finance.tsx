@@ -29,7 +29,6 @@ import { PatientNameLink } from '../components/patients/PatientNameLink';
 import { ClubAccessModal } from '../components/clubs/ClubAccessModal';
 import { openClubPortalPreview } from '../lib/clubPortalUtils';
 import {
-  fetchAllRows,
   getBillDate,
   getDateRange,
   isDateInRange,
@@ -41,7 +40,19 @@ import {
   isUnpaidBillingStatus,
 } from '../lib/financeUtils';
 import { getMoroccoNow, getMoroccoTodayStr, parseClinicDate } from '../lib/timeUtils';
-import { resolveOrBindCollaboratorSession, parseCollaboratorProfile } from '../lib/teamUtils';
+import { resolveOrBindCollaboratorSession, parseCollaboratorProfile, isPrimaryAdminEmail } from '../lib/teamUtils';
+import {
+  cachedFetch,
+  getCachedAuthSnapshot,
+} from '../lib/queryCache';
+import {
+  fetchClinicBillingsSWR,
+  fetchClinicExpensesSWR,
+  fetchClinicPatientsSWR,
+  fetchClinicAppointmentsSWR,
+  hasCachedClinicBundle,
+  invalidateClinicDatasets,
+} from '../lib/clinicDataCache';
 import {
   SPORTS_DISCIPLINES,
   PartnerClub,
@@ -75,8 +86,16 @@ export function Finance() {
   const [patientsList, setPatientsList] = useState<any[]>([]);
   const [appointmentsList, setAppointmentsList] = useState<any[]>([]);
   const [partnerClubs, setPartnerClubs] = useState<PartnerClub[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [userProfile, setUserProfile] = useState<any>(null);
+  const [loading, setLoading] = useState(() => !hasCachedClinicBundle(['billings', 'expenses', 'patients', 'appointments']));
+  const [userProfile, setUserProfile] = useState<any>(() => {
+    const snap = getCachedAuthSnapshot();
+    if (!snap) return null;
+    return {
+      role: isPrimaryAdminEmail(snap.email) ? 'admin' : snap.role,
+      email: snap.email,
+      permissions: snap.permissions,
+    };
+  });
   const [dateFilter, setDateFilter] = useState('month');
   const [customDate, setCustomDate] = useState(() => getMoroccoTodayStr());
   const [selectedMonths, setSelectedMonths] = useState<string[]>(() => {
@@ -144,7 +163,11 @@ export function Finance() {
   const [inlineRefValue, setInlineRefValue] = useState<string>('');
 
   useEffect(() => {
-    fetchFinancialData();
+    const snap = getCachedAuthSnapshot();
+    if (snap && snap.role !== 'admin' && !snap.permissions?.includes('finance_recettes')) {
+      setActiveTab('depenses');
+    }
+    fetchFinancialData(false);
   }, []);
 
   const showNotice = (type: 'success' | 'error', text: string) => {
@@ -156,20 +179,28 @@ export function Finance() {
     }
   };
 
-  const fetchFinancialData = async () => {
-    setLoading(true);
+  const fetchFinancialData = async (forceRefresh = false) => {
+    const warm = hasCachedClinicBundle(['billings', 'expenses', 'patients', 'appointments']);
+    if (!warm && !forceRefresh) {
+      setLoading(true);
+    }
 
     try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      if (session) {
-        const rawProfile = await resolveOrBindCollaboratorSession(supabase, {
-          id: session.user.id,
-          email: session.user.email,
-        });
-        if (rawProfile) {
-          const parsed = parseCollaboratorProfile(rawProfile, [], session.user);
+      const sessionPromise = supabase.auth.getSession().then(async ({ data: { session } }) => {
+        if (!session) return null;
+        const sessEmail = (session.user.email || '').trim().toLowerCase();
+        const rawProfile = await cachedFetch(
+          `auth_guard:profile:${session.user.id}:${sessEmail}`,
+          () =>
+            resolveOrBindCollaboratorSession(supabase, {
+              id: session.user.id,
+              email: sessEmail,
+            }),
+          { ttlMs: 45_000, tags: ['auth_guard', 'team_profiles'] }
+        );
+        if (rawProfile && !rawProfile.__transientError && !rawProfile.__blocked) {
+          const effRole = isPrimaryAdminEmail(sessEmail) ? 'admin' : rawProfile.role;
+          const parsed = parseCollaboratorProfile({ ...rawProfile, role: effRole }, [], session.user);
           setUserProfile(parsed);
           const hasRecettes =
             parsed.role === 'admin' || parsed.permissions?.includes('finance_recettes');
@@ -177,42 +208,57 @@ export function Finance() {
             setActiveTab('depenses');
           }
         }
-      }
+        return rawProfile;
+      });
 
-      const [billingData, expenseData, patData, apptData, loadedTemplates, loadedRefs] =
+      const applyBillingsState = (rawBills: any[], appts: any[]) => {
+        const cleanBills = sanitizeBillings(rawBills || [], appts || []);
+        setBillings(cleanBills.filter((b) => isPaidBillingStatus(b.statut)));
+        setUnpaidBillings(cleanBills.filter((b) => isUnpaidBillingStatus(b.statut)));
+      };
+
+      const [billRes, expRes, patRes, appRes, loadedTemplates, loadedRefs] =
         await Promise.all([
-          fetchAllRows(
-            'billings',
-            'id, patient_id, appointment_id, montant, type_paiement, statut, date_facturation, patients(id, nom, prenom, atcd), appointments(id, date_heure, statut)',
-            {
-              column: 'date_facturation',
-              ascending: false,
-            }
-          ),
-          fetchAllRows('expenses', 'id, amount, category, description, date', { column: 'date', ascending: false }),
-          fetchAllRows('patients', 'id, nom, prenom, telephone, atcd'),
-          fetchAllRows('appointments', 'id, patient_id, statut, date_heure'),
+          fetchClinicBillingsSWR({
+            forceRefresh,
+            onRevalidate: (fresh) => applyBillingsState(fresh, appointmentsList),
+          }),
+          fetchClinicExpensesSWR({
+            forceRefresh,
+            onRevalidate: (fresh) =>
+              setExpenses((fresh || []).map((e: any) => ({ ...e, amount: roundMoney(e.amount) }))),
+          }),
+          fetchClinicPatientsSWR({
+            forceRefresh,
+            onRevalidate: (fresh) => {
+              setPatientsList(fresh || []);
+              void fetchPartnerClubs(supabase, fresh || []).then(setPartnerClubs);
+            },
+          }),
+          fetchClinicAppointmentsSWR({
+            forceRefresh,
+            onRevalidate: (fresh) => setAppointmentsList(fresh || []),
+          }),
           fetchDocumentTemplates(supabase),
           fetchCustomInvoiceRefs(supabase),
+          sessionPromise,
         ]);
 
       setDocTemplates(loadedTemplates);
       setCustomInvoiceRefs(loadedRefs);
 
-      const safePatients = patData || [];
-      const safeAppointments = apptData || [];
+      const safePatients = patRes.data || [];
+      const safeAppointments = appRes.data || [];
       setPatientsList(safePatients);
       setAppointmentsList(safeAppointments);
 
       const loadedClubs = await fetchPartnerClubs(supabase, safePatients);
       setPartnerClubs(loadedClubs);
 
-      const cleanBills = sanitizeBillings(billingData || [], safeAppointments);
-      setBillings(cleanBills.filter((b) => isPaidBillingStatus(b.statut)));
-      setUnpaidBillings(cleanBills.filter((b) => isUnpaidBillingStatus(b.statut)));
+      applyBillingsState(billRes.data || [], safeAppointments);
 
       setExpenses(
-        (expenseData || []).map((e: any) => ({
+        (expRes.data || []).map((e: any) => ({
           ...e,
           amount: roundMoney(e.amount),
         }))
@@ -538,7 +584,8 @@ export function Finance() {
           }
         })
       );
-      await fetchFinancialData();
+      invalidateClinicDatasets('billings', 'appointments');
+      await fetchFinancialData(true);
       showNotice(
         'success',
         `Toutes les factures en attente du club « ${clubStat.name} » (${clubStat.totalUnpaid.toLocaleString()} DH) ont été marquées comme réglées.`
@@ -579,6 +626,7 @@ export function Finance() {
       .select('id, amount, category, description, date');
 
     if (!error && data) {
+      invalidateClinicDatasets('expenses');
       setExpenses([{ ...data[0], amount: roundMoney(data[0].amount) }, ...expenses]);
       setIsExpenseModalOpen(false);
       setNewExpense({
@@ -620,7 +668,8 @@ export function Finance() {
         await supabase.from('appointments').update({ statut: 'Effectué' }).eq('id', appointmentId);
       }
 
-      await fetchFinancialData();
+      invalidateClinicDatasets('billings', 'appointments');
+      await fetchFinancialData(true);
       showNotice('success', 'Facture marquée comme réglée.');
     } catch (error: any) {
       console.error('Settle error details:', error);
@@ -705,7 +754,8 @@ export function Finance() {
           .eq('id', appId);
       }
 
-      await fetchFinancialData();
+      invalidateClinicDatasets('billings', 'appointments');
+      await fetchFinancialData(true);
       setIsEditBillModalOpen(false);
       setEditingBill(null);
       showNotice('success', 'Règlement et référence mis à jour avec succès.');
@@ -724,7 +774,8 @@ export function Finance() {
       const { error } = await supabase.from('billings').delete().eq('id', editingBill.id);
       if (error) throw error;
 
-      await fetchFinancialData();
+      invalidateClinicDatasets('billings', 'appointments');
+      await fetchFinancialData(true);
       setIsEditBillModalOpen(false);
       setEditingBill(null);
       setConfirmDeleteBill(false);

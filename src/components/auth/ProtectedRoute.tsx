@@ -16,6 +16,9 @@ import {
 import {
   cachedFetch,
   clearQueryCache,
+  getCachedAuthSnapshot,
+  setCachedAuthSnapshot,
+  CachedAuthSnapshot,
   revalidateCacheTag,
   shouldRunFocusRefetch,
 } from '../../lib/queryCache';
@@ -26,10 +29,46 @@ interface ProtectedRouteProps {
   allowedPermissions?: string[];
 }
 
+function canSatisfyRouteFromSnapshot(
+  snapshot: CachedAuthSnapshot | null,
+  allowedRoles?: string[],
+  allowedPermissions?: string[]
+): boolean {
+  if (!snapshot || snapshot.blocked) return false;
+
+  const checkRoles = Boolean(allowedRoles && allowedRoles.length > 0);
+  const checkPerms = Boolean(allowedPermissions && allowedPermissions.length > 0);
+  if (!checkRoles && !checkPerms) return true;
+
+  const effectiveRole = isPrimaryAdminEmail(snapshot.email) ? 'admin' : snapshot.role;
+
+  if (effectiveRole === 'club') {
+    return checkRoles && allowedRoles!.includes('club');
+  }
+  if (effectiveRole === 'patient' || snapshot.isPatient) {
+    return checkRoles && allowedRoles!.includes('patient');
+  }
+
+  const roleOk = checkRoles ? allowedRoles!.includes(effectiveRole) : true;
+  if (!roleOk) return false;
+
+  if (checkPerms) {
+    if (effectiveRole === 'admin') return true;
+    return allowedPermissions!.some((p) => snapshot.permissions.includes(p));
+  }
+
+  return true;
+}
+
 export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: ProtectedRouteProps) {
-  const [loading, setLoading] = useState(true);
-  const [authorized, setAuthorized] = useState(false);
-  const authorizedRef = useRef(false);
+  const initialOk = canSatisfyRouteFromSnapshot(
+    getCachedAuthSnapshot(),
+    allowedRoles,
+    allowedPermissions
+  );
+  const [loading, setLoading] = useState(!initialOk);
+  const [authorized, setAuthorized] = useState(initialOk);
+  const authorizedRef = useRef(initialOk);
 
   const rolesKey = (allowedRoles || []).join(',');
   const permsKey = (allowedPermissions || []).join(',');
@@ -41,7 +80,19 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
 
   useEffect(() => {
     const mountState = { current: true };
-    checkAuth(false, mountState);
+    const snapOk = canSatisfyRouteFromSnapshot(
+      getCachedAuthSnapshot(),
+      allowedRoles,
+      allowedPermissions
+    );
+
+    if (snapOk) {
+      updateAuthorized(true);
+      setLoading(false);
+      checkAuth(true, mountState);
+    } else {
+      checkAuth(false, mountState);
+    }
 
     const handleWindowFocus = () => {
       if (mountState.current && shouldRunFocusRefetch('auth_guard:focus', 30_000)) {
@@ -119,6 +170,7 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
       if (!mountState.current) return;
 
       if (sessionError || !session) {
+        clearQueryCache();
         if (sessionError) {
           clearStoredAuthSession();
           await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
@@ -198,6 +250,16 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
         // Patient or Club accounts without a staff `profiles` row
         if (!profile || profile.__transientError) {
           if (isClubAccount) {
+            setCachedAuthSnapshot({
+              userId: session.user.id,
+              email: sessionEmail,
+              role: 'club',
+              permissions: [],
+              isClub: true,
+              isPatient: false,
+              blocked: false,
+              verifiedAt: Date.now(),
+            });
             if (checkRoles && allowedRoles?.includes('club')) {
               updateAuthorized(true);
             } else {
@@ -207,6 +269,16 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
             return;
           }
           if (isPatientEmail) {
+            setCachedAuthSnapshot({
+              userId: session.user.id,
+              email: sessionEmail,
+              role: 'patient',
+              permissions: [],
+              isClub: false,
+              isPatient: true,
+              blocked: false,
+              verifiedAt: Date.now(),
+            });
             if (checkRoles && allowedRoles?.includes('patient')) {
               updateAuthorized(true);
             } else {
@@ -227,6 +299,16 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
 
         // If a Partner Club account navigated to any non-club page, redirect strictly to `#espace-club`
         if (effectiveRole === 'club') {
+          setCachedAuthSnapshot({
+            userId: session.user.id,
+            email: sessionEmail,
+            role: 'club',
+            permissions: [],
+            isClub: true,
+            isPatient: false,
+            blocked: false,
+            verifiedAt: Date.now(),
+          });
           if (checkRoles && allowedRoles?.includes('club')) {
             updateAuthorized(true);
           } else {
@@ -235,6 +317,19 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
           }
           return;
         }
+
+        const parsed = parseCollaboratorProfile({ ...profile, role: effectiveRole }, [], session.user);
+
+        setCachedAuthSnapshot({
+          userId: session.user.id,
+          email: sessionEmail,
+          role: effectiveRole,
+          permissions: parsed.permissions || [],
+          isClub: false,
+          isPatient: effectiveRole === 'patient' || isPatientEmail,
+          blocked: false,
+          verifiedAt: Date.now(),
+        });
 
         // If a patient account navigated to a staff-only page, redirect them back to their portal without signing out
         if ((effectiveRole === 'patient' || isPatientEmail) && !(checkRoles && allowedRoles?.includes('patient'))) {
@@ -249,8 +344,6 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
         if (checkRoles) {
           roleOk = allowedRoles!.includes(effectiveRole);
         }
-
-        const parsed = parseCollaboratorProfile({ ...profile, role: effectiveRole }, [], session.user);
 
         if (checkPerms) {
           if (effectiveRole === 'admin') {

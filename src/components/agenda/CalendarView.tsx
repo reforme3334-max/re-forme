@@ -10,7 +10,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { useAppointmentNotifications } from '@/contexts/AppointmentNotificationsContext';
 import { getMoroccoNow, parseClinicDate, toClinicIsoString } from '@/lib/timeUtils';
 import { parsePatientMutuelle } from '@/lib/mutuelleUtils';
-import { resolveOrBindCollaboratorSession } from '@/lib/teamUtils';
+import { resolveOrBindCollaboratorSession, isPrimaryAdminEmail } from '@/lib/teamUtils';
 import { roundMoney, isPaidBillingStatus } from '@/lib/financeUtils';
 import { openPatientDossier } from '@/lib/patientNavigation';
 import { DualMotifSelector } from '@/components/motifs/DualMotifSelector';
@@ -34,10 +34,19 @@ import {
 } from '@/lib/validationSchemas';
 import {
   cachedFetch,
-  revalidateCacheTag,
+  cachedFetchSWR,
+  getCachedAuthSnapshot,
+  getCachedValue,
   shouldRunFocusRefetch,
   markRefreshedNow,
 } from '@/lib/queryCache';
+import {
+  fetchClinicPatientsSWR,
+  fetchClinicTherapistsSWR,
+  fetchClinicTreatmentsSWR,
+  fetchClinicMotifsSWR,
+  invalidateClinicDatasets,
+} from '@/lib/clinicDataCache';
 
 interface Patient {
   id: string;
@@ -122,7 +131,10 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
   const [isBillingModalOpen, setIsBillingModalOpen] = useState(false);
   const [selectedAppointment, setSelectedAppointment] = useState<Appointment | null>(null);
   const [existingBilling, setExistingBilling] = useState<any | null>(null);
-  const [isAdmin, setIsAdmin] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(() => {
+    const snap = getCachedAuthSnapshot();
+    return Boolean(snap && (snap.role === 'admin' || isPrimaryAdminEmail(snap.email)));
+  });
   const [billingAmount, setBillingAmount] = useState('50');
   const [paymentType, setPaymentType] = useState('Patient');
   const [editDate, setEditDate] = useState('');
@@ -167,11 +179,17 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
       try {
         const { data: { session } } = await supabase.auth.getSession();
         if (session) {
-          const profile = await resolveOrBindCollaboratorSession(supabase, {
-            id: session.user.id,
-            email: session.user.email,
-          });
-          setIsAdmin(profile?.role === 'admin');
+          const sessEmail = (session.user.email || '').trim().toLowerCase();
+          const profile = await cachedFetch(
+            `auth_guard:profile:${session.user.id}:${sessEmail}`,
+            () =>
+              resolveOrBindCollaboratorSession(supabase, {
+                id: session.user.id,
+                email: sessEmail,
+              }),
+            { ttlMs: 45_000, tags: ['auth_guard', 'team_profiles'] }
+          );
+          setIsAdmin(profile?.role === 'admin' || isPrimaryAdminEmail(sessEmail));
         }
       } catch (err) {
         console.warn('Could not determine user role in CalendarView:', err);
@@ -212,25 +230,20 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
 
   // Load static/cached lists once on mount and throttle focus refetches
   useEffect(() => {
-    fetchTherapists();
     fetchMotifs();
-    fetchPatients();
 
     const handleFocus = () => {
-      if (shouldRunFocusRefetch('agenda:focus', 30_000)) {
-        fetchAppointments(false);
-        fetchPatients(true);
+      if (shouldRunFocusRefetch('agenda:focus', 40_000)) {
+        fetchAppointments(true);
       }
     };
     const handlePainEvent = () => {
-      revalidateCacheTag('agenda_patients');
-      fetchAppointments(false);
+      invalidateClinicDatasets('patients');
+      fetchAppointments(true);
     };
     const handlePathologyEvent = () => {
-      revalidateCacheTag('agenda_patients');
-      revalidateCacheTag('agenda_treatments');
+      invalidateClinicDatasets('patients', 'treatments', 'appointments');
       fetchAppointments(true);
-      fetchPatients(true);
     };
     window.addEventListener('focus', handleFocus);
     window.addEventListener('reforme_pain_updated', handlePainEvent);
@@ -242,7 +255,7 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     };
   }, []);
 
-  // Only re-fetch range-scoped appointments when navigating dates
+  // Fetch appointments + shared reference tables in parallel when navigating dates
   useEffect(() => {
     try {
       sessionStorage.setItem('reforme_agenda_current_date', currentDate.toISOString());
@@ -264,33 +277,14 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     }
   };
 
-  const fetchTherapists = async (forceRefresh = false) => {
-    const data = await cachedFetch(
-      'therapists:agenda',
-      async () => {
-        const { data: rows, error } = await supabase
-          .from('therapists')
-          .select('id, nom, prenom, specialite, email, tel')
-          .order('nom');
-        return !error && rows ? rows : [];
-      },
-      { ttlMs: 120_000, tags: ['therapists'], forceRefresh }
-    );
-    setTherapists(data);
-    return data;
-  };
-
   const fetchMotifs = async (forceRefresh = false) => {
-    const dbMotifs = await cachedFetch(
-      'seance_motifs:names',
-      async () => {
-        const { data, error } = await supabase.from('seance_motifs').select('nom');
-        return !error && data ? data.map((m) => m.nom) : null;
-      },
-      { ttlMs: 120_000, tags: ['motifs'], forceRefresh }
-    );
-    if (dbMotifs) {
-      setMotifs(Array.from(new Set([...MOTIFS_SEANCE, ...dbMotifs])));
+    const res = await fetchClinicMotifsSWR({
+      forceRefresh,
+      onRevalidate: (fresh) =>
+        setMotifs(Array.from(new Set([...MOTIFS_SEANCE, ...fresh.map((m) => m.nom)]))),
+    });
+    if (res.data) {
+      setMotifs(Array.from(new Set([...MOTIFS_SEANCE, ...res.data.map((m) => m.nom)])));
     } else {
       setMotifs(MOTIFS_SEANCE);
     }
@@ -303,98 +297,104 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
       if (!motifs.some(m => m.toLowerCase() === part.toLowerCase())) {
         const { error } = await supabase.from('seance_motifs').insert([{ nom: part }]);
         if (!error) {
-          revalidateCacheTag('motifs');
+          invalidateClinicDatasets('motifs');
           setMotifs(prev => [...prev, part]);
         }
       }
     }
   };
 
-  const fetchAppointments = async (forceRelations = false) => {
-    markRefreshedNow('agenda:focus');
-    const startRange = subDays(currentDate, 35).toISOString();
-    const endRange = addDays(currentDate, 35).toISOString();
-
-    const { data: appData, error: appError } = await supabase
-      .from('appointments')
-      .select('id, patient_id, therapist_id, date_heure, duree, statut, notes_seance, created_at')
-      .gte('date_heure', startRange)
-      .lte('date_heure', endRange);
-    
-    if (!appError && appData) {
-      const [patData, therData, treatData] = await Promise.all([
-        cachedFetch(
-          'agenda_patients:full',
-          async () => {
-            const { data } = await supabase
-              .from('patients')
-              .select('id, nom, prenom, telephone, pathologie, nombre_seances, notes_antecedents, created_at, atcd, follow_up_status')
-              .order('nom');
-            return data || [];
-          },
-          { ttlMs: 45_000, tags: ['agenda_patients'], forceRefresh: forceRelations }
-        ),
-        cachedFetch(
-          'therapists:agenda',
-          async () => {
-            const { data } = await supabase
-              .from('therapists')
-              .select('id, nom, prenom, specialite, email, tel')
-              .order('nom');
-            return data || [];
-          },
-          { ttlMs: 120_000, tags: ['therapists'], forceRefresh: forceRelations }
-        ),
-        cachedFetch(
-          'agenda_treatments:all',
-          async () => {
-            const { data } = await supabase
-              .from('treatments')
-              .select('id, patient_id, motif, nombre_seances_prescrites, date_debut, medecin_prescripteur, statut, created_at');
-            return data || [];
-          },
-          { ttlMs: 45_000, tags: ['agenda_treatments'], forceRefresh: forceRelations }
-        ),
-      ]);
-
-      if (treatData) setTreatments(treatData);
-
-      const patientsMap = new Map(patData ? patData.map((p: any) => [p.id, p]) : []);
-      const therapistsMap = new Map(therData ? therData.map((t: any) => [t.id, t]) : []);
-
-      const mappedData = appData.map((app: any) => {
-        const meta = parseAppointmentNoteMetadata(app.notes_seance);
-        const resolvedTherapistId = meta.therapistId || app.therapist_id;
-
-        return {
-          ...app,
-          therapist_id: resolvedTherapistId,
-          pathology_id: meta.pathologyId,
-          notes_seance: meta.cleanText,
-          patients: patientsMap.get(app.patient_id),
-          therapists: therapistsMap.get(resolvedTherapistId),
-        };
-      });
-
-      setAppointments(mappedData);
-    } else if (appError) {
-      console.warn("Avertissement chargement rendez-vous:", appError?.message);
-    }
+  const mapAgendaAppointments = (appData: any[], patData: any[], therData: any[]): Appointment[] => {
+    const patientsMap = new Map((patData || []).map((p: any) => [p.id, p]));
+    const therapistsMap = new Map((therData || []).map((t: any) => [t.id, t]));
+    return (appData || []).map((app: any) => {
+      const meta = parseAppointmentNoteMetadata(app.notes_seance);
+      const resolvedTherapistId = meta.therapistId || app.therapist_id;
+      return {
+        ...app,
+        therapist_id: resolvedTherapistId,
+        pathology_id: meta.pathologyId,
+        notes_seance: meta.cleanText,
+        patients: patientsMap.get(app.patient_id),
+        therapists: therapistsMap.get(resolvedTherapistId),
+      };
+    });
   };
 
-  const fetchPatients = async (forceRefresh = false) => {
-    const data = await cachedFetch(
-      'agenda_patients:full',
-      async () => {
-        const { data: rows, error } = await supabase
-          .from('patients')
-          .select('id, nom, prenom, telephone, pathologie, nombre_seances, notes_antecedents, created_at, atcd, follow_up_status')
-          .order('nom');
-        return !error && rows ? rows : [];
-      },
-      { ttlMs: 45_000, tags: ['agenda_patients'], forceRefresh }
-    );
-    setPatients(data);
+  const fetchAppointments = async (forceRefresh = false) => {
+    markRefreshedNow('agenda:focus');
+    const startDateRange = subDays(currentDate, 35);
+    const endDateRange = addDays(currentDate, 35);
+    const startRange = startDateRange.toISOString();
+    const endRange = endDateRange.toISOString();
+    const rangeCacheKey = `agenda_appointments:${format(startDateRange, 'yyyy-MM-dd')}:${format(endDateRange, 'yyyy-MM-dd')}`;
+
+    try {
+      const [appRes, patRes, therRes, treatRes] = await Promise.all([
+        cachedFetchSWR<any[]>(
+          rangeCacheKey,
+          async () => {
+            const { data, error } = await supabase
+              .from('appointments')
+              .select('id, patient_id, therapist_id, date_heure, duree, statut, notes_seance, created_at')
+              .gte('date_heure', startRange)
+              .lte('date_heure', endRange);
+            if (error) throw error;
+            return data || [];
+          },
+          {
+            ttlMs: 25_000,
+            staleMs: 240_000,
+            tags: ['agenda_appointments', 'clinic:appointments'],
+            forceRefresh,
+            onRevalidate: (freshApps) => {
+              const latestPatients = getCachedValue<any[]>('clinic:patients:full')?.data || patients;
+              const latestTherapists = getCachedValue<any[]>('therapists:all')?.data || therapists;
+              setAppointments(mapAgendaAppointments(freshApps || [], latestPatients, latestTherapists));
+            },
+          }
+        ),
+        fetchClinicPatientsSWR({
+          forceRefresh,
+          onRevalidate: (freshPats) => {
+            const nextPats = freshPats || [];
+            setPatients(nextPats);
+            const cachedApps = getCachedValue<any[]>(rangeCacheKey)?.data;
+            if (cachedApps) {
+              const latestTherapists = getCachedValue<any[]>('therapists:all')?.data || therapists;
+              setAppointments(mapAgendaAppointments(cachedApps, nextPats, latestTherapists));
+            }
+          },
+        }),
+        fetchClinicTherapistsSWR({
+          forceRefresh,
+          onRevalidate: (freshTher) => {
+            const nextTher = freshTher || [];
+            setTherapists(nextTher);
+            const cachedApps = getCachedValue<any[]>(rangeCacheKey)?.data;
+            if (cachedApps) {
+              const latestPatients = getCachedValue<any[]>('clinic:patients:full')?.data || patients;
+              setAppointments(mapAgendaAppointments(cachedApps, latestPatients, nextTher));
+            }
+          },
+        }),
+        fetchClinicTreatmentsSWR({
+          forceRefresh,
+          onRevalidate: (freshTreat) => setTreatments(freshTreat || []),
+        }),
+      ]);
+
+      const patData = patRes.data || [];
+      const therData = therRes.data || [];
+      const treatData = treatRes.data || [];
+
+      setPatients(patData);
+      setTherapists(therData);
+      setTreatments(treatData);
+      setAppointments(mapAgendaAppointments(appRes.data || [], patData, therData));
+    } catch (err: any) {
+      console.warn('Avertissement chargement rendez-vous:', err?.message || err);
+    }
   };
 
   const syncPatientAgendaReminders = async (patientId: string, patientName?: string) => {
@@ -532,10 +532,11 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
         savedPatient ? `${savedPatient.prenom} ${savedPatient.nom}`.trim() : undefined
       );
 
+      invalidateClinicDatasets('appointments');
       setIsModalOpen(false);
       setSelectedPatient('');
       setNewAppointmentPathologyId('');
-      fetchAppointments();
+      fetchAppointments(true);
     } else {
       setErrorMsg("Erreur d'ajout : " + error.message);
     }
@@ -603,8 +604,9 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
       });
       void syncPatientAgendaReminders(selectedAppointment.patient_id, patName);
 
+      invalidateClinicDatasets('appointments');
       setIsBillingModalOpen(false);
-      fetchAppointments();
+      fetchAppointments(true);
     } else {
       setErrorMsg("Erreur de modification : " + error.message);
     }
@@ -648,8 +650,9 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
       });
       void syncPatientAgendaReminders(selectedAppointment.patient_id, patName);
 
+      invalidateClinicDatasets('appointments', 'billings');
       setIsBillingModalOpen(false);
-      fetchAppointments();
+      fetchAppointments(true);
     } else {
       setErrorMsg("Erreur d'annulation : " + error.message);
     }
@@ -714,7 +717,8 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
       });
       void syncPatientAgendaReminders(selectedAppointment.patient_id, patName);
 
-      await fetchAppointments();
+      invalidateClinicDatasets('appointments');
+      await fetchAppointments(true);
       setIsBillingModalOpen(false);
     } catch (err: any) {
       setErrorMsg("Erreur lors de la validation: " + err.message);
@@ -839,9 +843,10 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
 
     setLoading(false);
     if (!billingError) {
+      invalidateClinicDatasets('appointments', 'billings');
       setIsBillingModalOpen(false);
       setSelectedAppointment(null);
-      fetchAppointments();
+      fetchAppointments(true);
     } else {
       setErrorMsg("Erreur de facturation : " + billingError.message);
     }
@@ -953,9 +958,10 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
 
     setLoading(false);
     if (!billError) {
+      invalidateClinicDatasets('appointments', 'billings');
       setIsBillingModalOpen(false);
       setSelectedAppointment(null);
-      fetchAppointments();
+      fetchAppointments(true);
     } else {
       setErrorMsg("Rendez-vous marqué impayé mais échec mise à jour facture : " + billError.message);
     }

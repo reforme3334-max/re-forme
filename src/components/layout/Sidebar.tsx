@@ -4,6 +4,8 @@ import { Button } from '../ui/button';
 import { supabase, clearStoredAuthSession } from '../../lib/supabaseClient';
 import { useAppointmentNotifications } from '../../contexts/AppointmentNotificationsContext';
 import { isPrimaryAdminEmail, parseCollaboratorProfile, resolveOrBindCollaboratorSession } from '../../lib/teamUtils';
+import { cachedFetch, clearQueryCache, getCachedAuthSnapshot } from '../../lib/queryCache';
+import { preloadRouteChunk } from '../../App';
 
 interface SidebarProps {
   onClose: () => void;
@@ -11,18 +13,27 @@ interface SidebarProps {
 
 export function Sidebar({ onClose }: SidebarProps) {
   const [currentHash, setCurrentHash] = useState(window.location.hash || '#dashboard');
-  const [userProfile, setUserProfile] = useState<any>(null);
+  const [userProfile, setUserProfile] = useState<any>(() => {
+    const snap = getCachedAuthSnapshot();
+    if (!snap) return null;
+    return {
+      role: snap.role,
+      name: isPrimaryAdminEmail(snap.email) ? 'Administrateur' : snap.email.split('@')[0],
+      email: snap.email,
+      permissions: snap.permissions,
+    };
+  });
   const { pendingCount } = useAppointmentNotifications();
 
   useEffect(() => {
     const handleHashChange = () => {
       setCurrentHash(window.location.hash || '#dashboard');
     };
-    const handleProfileUpdated = () => fetchUserProfile();
+    const handleProfileUpdated = () => fetchUserProfile(true);
     window.addEventListener('hashchange', handleHashChange);
     window.addEventListener('reforme-team-updated', handleProfileUpdated);
 
-    fetchUserProfile();
+    fetchUserProfile(false);
 
     return () => {
       window.removeEventListener('hashchange', handleHashChange);
@@ -30,17 +41,23 @@ export function Sidebar({ onClose }: SidebarProps) {
     };
   }, []);
 
-  const fetchUserProfile = async () => {
+  const fetchUserProfile = async (forceRefresh = false) => {
     const { data: { session } } = await supabase.auth.getSession();
     if (session) {
-      const data = await resolveOrBindCollaboratorSession(supabase, {
-        id: session.user.id,
-        email: session.user.email,
-      });
+      const sessEmail = (session.user.email || '').trim().toLowerCase();
+      const data = await cachedFetch(
+        `auth_guard:profile:${session.user.id}:${sessEmail}`,
+        () =>
+          resolveOrBindCollaboratorSession(supabase, {
+            id: session.user.id,
+            email: sessEmail,
+          }),
+        { ttlMs: 45_000, tags: ['auth_guard', 'team_profiles'], forceRefresh }
+      );
       if (data && !data.__transientError && !data.__blocked) {
-        const effRole = isPrimaryAdminEmail(session.user.email) ? 'admin' : data.role;
+        const effRole = isPrimaryAdminEmail(sessEmail) ? 'admin' : data.role;
         setUserProfile(parseCollaboratorProfile({ ...data, role: effRole }, [], session.user));
-      } else if (isPrimaryAdminEmail(session.user.email)) {
+      } else if (isPrimaryAdminEmail(sessEmail)) {
         setUserProfile({
           role: 'admin',
           name: 'Administrateur',
@@ -52,6 +69,7 @@ export function Sidebar({ onClose }: SidebarProps) {
   };
 
   const handleLogout = async () => {
+    clearQueryCache();
     try {
       sessionStorage.removeItem('reforme_portal_patient_phone');
     } catch {}
@@ -106,6 +124,8 @@ export function Sidebar({ onClose }: SidebarProps) {
               <a
                 key={item.label}
                 href={item.href}
+                onMouseEnter={() => preloadRouteChunk(item.href)}
+                onTouchStart={() => preloadRouteChunk(item.href)}
                 onClick={onClose}
                 className={`flex items-center justify-between rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${
                   isActive
