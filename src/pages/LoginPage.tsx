@@ -28,6 +28,7 @@ import {
   parseClubProfileMeta,
   resolveClubLoginCandidates,
 } from '../lib/clubPortalUtils';
+import { loginFormSchema, formatZodError } from '../lib/validationSchemas';
 
 export function LoginPage() {
   const [email, setEmail] = useState('');
@@ -154,6 +155,10 @@ export function LoginPage() {
 
     const isInternalAdminAlias = rawClean === 'admin' || rawClean === 'admin@reforme.com';
     const targetEmail = isInternalAdminAlias ? OWNER_RECOVERY_EMAIL : rawClean;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      setError('Veuillez saisir une adresse email valide pour la réinitialisation.');
+      return;
+    }
 
     setResetLoading(true);
     try {
@@ -203,8 +208,12 @@ export function LoginPage() {
 
     try {
       const rawIdentifier = stripInvisibleChars(email);
-      if (!rawIdentifier) {
-        throw new Error('Veuillez saisir votre adresse email ou votre numéro de téléphone.');
+      const parsedLogin = loginFormSchema.safeParse({
+        identifier: rawIdentifier,
+        password,
+      });
+      if (!parsedLogin.success) {
+        throw new Error(formatZodError(parsedLogin.error));
       }
 
       const isAdminShorthand = rawIdentifier.toLowerCase() === 'admin';
@@ -455,6 +464,8 @@ export function LoginPage() {
             <img
               src="/reforme-logo.png"
               alt="ReForme Center"
+              decoding="async"
+              fetchPriority="high"
               className="h-11 sm:h-12 w-auto object-contain"
             />
           </div>

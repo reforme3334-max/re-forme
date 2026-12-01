@@ -244,7 +244,7 @@ export function DocumentTemplateEditor() {
     }
   };
 
-  const handleDownloadSamplePdf = () => {
+  const handleDownloadSamplePdf = async () => {
     const demoPatient = {
       nom: 'ALAOUI',
       prenom: 'Karim',
@@ -257,7 +257,7 @@ export function DocumentTemplateEditor() {
     };
 
     if (previewDoc === 'invoice') {
-      exportPatientInvoicePDF(config, {
+      await exportPatientInvoicePDF(config, {
         patient: demoPatient,
         invoiceNumber: formatInvoiceReference(config),
         billings: [
@@ -288,7 +288,7 @@ export function DocumentTemplateEditor() {
         ],
       });
     } else {
-      exportCareCalendarPDF(config, {
+      await exportCareCalendarPDF(config, {
         patient: demoPatient,
         treatments: [
           {
@@ -1357,6 +1357,8 @@ export function DocumentTemplateEditor() {
                           <img
                             src={config.header.logoDataUrl}
                             alt="Logo du cabinet"
+                            loading="lazy"
+                            decoding="async"
                             referrerPolicy="no-referrer"
                             className="h-14 w-14 object-contain rounded-lg bg-white border border-slate-200 p-1"
                           />
@@ -1960,6 +1962,8 @@ export function DocumentTemplateEditor() {
                         <img
                           src={config.header.logoDataUrl}
                           alt="Logo"
+                          loading="lazy"
+                          decoding="async"
                           referrerPolicy="no-referrer"
                           className={`h-11 w-11 object-contain bg-white rounded-md p-1 shrink-0 ${
                             isColorless ? 'border border-slate-200' : ''
@@ -2025,6 +2029,8 @@ export function DocumentTemplateEditor() {
                       <img
                         src={config.header.logoDataUrl}
                         alt="Logo"
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="h-12 w-auto object-contain mx-auto mb-2"
                       />
@@ -2071,6 +2077,8 @@ export function DocumentTemplateEditor() {
                           <img
                             src={config.header.logoDataUrl}
                             alt="Logo"
+                            loading="lazy"
+                            decoding="async"
                             referrerPolicy="no-referrer"
                             className="h-11 w-11 object-contain shrink-0"
                           />

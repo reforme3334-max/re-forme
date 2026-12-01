@@ -166,6 +166,21 @@ export async function resolvePatientLoginCandidates(
     }
   };
 
+  try {
+    const { data: rpcEmails, error: rpcErr } = await supabaseClient.rpc(
+      'resolve_patient_login_emails_rpc',
+      { p_identifier: stripped }
+    );
+    if (!rpcErr && Array.isArray(rpcEmails) && rpcEmails.length > 0) {
+      for (const e of rpcEmails) addCandidate(e);
+      if (candidates.length > 0) {
+        return candidates;
+      }
+    }
+  } catch {
+    // Fallback below if RPC is not yet deployed in Supabase
+  }
+
   let allPatients: any[] = [];
   try {
     allPatients =

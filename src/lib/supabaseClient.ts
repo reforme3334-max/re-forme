@@ -1,7 +1,9 @@
 import { createClient } from '@supabase/supabase-js';
 
-export const supabaseUrl = 'https://tcoetmkdirgvweqvrdzn.supabase.co';
-export const supabaseAnonKey = 'sb_publishable_4auIo4JL0y9_1eYR0ZiRnw_zkH6iQGJ';
+export const supabaseUrl =
+  (import.meta.env.VITE_SUPABASE_URL || 'https://tcoetmkdirgvweqvrdzn.supabase.co').trim();
+export const supabaseAnonKey =
+  (import.meta.env.VITE_SUPABASE_ANON_KEY || 'sb_publishable_4auIo4JL0y9_1eYR0ZiRnw_zkH6iQGJ').trim();
 
 const AUTH_STORAGE_KEY = 'sb-tcoetmkdirgvweqvrdzn-auth-token';
 

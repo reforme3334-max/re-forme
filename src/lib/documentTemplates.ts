@@ -1,11 +1,11 @@
 import { SupabaseClient } from '@supabase/supabase-js';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
-import * as XLSX from 'xlsx';
+import type jsPDF from 'jspdf';
 import { formatMoney, getBillDate, isPaidBillingStatus, isUnpaidBillingStatus, roundMoney, sumMoney } from './financeUtils';
 import { parseClinicDate } from './timeUtils';
 import { parsePatientMutuelle } from './mutuelleUtils';
 import { getActivePathologySummary } from './pathologyUtils';
+import { sanitizeSpreadsheetCell } from './validationSchemas';
+import { cachedFetch, revalidateCacheTag } from './queryCache';
 
 export const DOC_TEMPLATE_PREFIX = '__doc_templates:';
 export const INV_REFS_PREFIX = '__inv_refs:';
@@ -224,36 +224,42 @@ export function getCachedDocumentTemplates(): DocumentTemplatesConfig {
 export async function fetchDocumentTemplates(
   supabaseClient: SupabaseClient
 ): Promise<DocumentTemplatesConfig> {
-  try {
-    const { data: admins, error } = await supabaseClient
-      .from('profiles')
-      .select('permissions, created_at')
-      .eq('role', 'admin')
-      .order('created_at', { ascending: true });
+  return cachedFetch(
+    'doc_templates:config',
+    async () => {
+      try {
+        const { data: admins, error } = await supabaseClient
+          .from('profiles')
+          .select('permissions, created_at')
+          .eq('role', 'admin')
+          .order('created_at', { ascending: true });
 
-    if (!error && admins) {
-      for (const admin of admins) {
-        const rawArr: string[] = Array.isArray(admin?.permissions) ? admin.permissions : [];
-        const found = rawArr.find(
-          (item) => typeof item === 'string' && item.startsWith(DOC_TEMPLATE_PREFIX)
-        );
-        if (found) {
-          const parsed = JSON.parse(found.slice(DOC_TEMPLATE_PREFIX.length));
-          const merged = mergeWithDefaults(parsed);
-          try {
-            localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(merged));
-          } catch {
-            // Ignore local cache quota
+        if (!error && admins) {
+          for (const admin of admins) {
+            const rawArr: string[] = Array.isArray(admin?.permissions) ? admin.permissions : [];
+            const found = rawArr.find(
+              (item) => typeof item === 'string' && item.startsWith(DOC_TEMPLATE_PREFIX)
+            );
+            if (found) {
+              const parsed = JSON.parse(found.slice(DOC_TEMPLATE_PREFIX.length));
+              const merged = mergeWithDefaults(parsed);
+              try {
+                localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(merged));
+              } catch {
+                // Ignore local cache quota
+              }
+              return merged;
+            }
           }
-          return merged;
         }
+      } catch (err) {
+        console.warn('Could not load document templates from Supabase, using local cache:', err);
       }
-    }
-  } catch (err) {
-    console.warn('Could not load document templates from Supabase, using local cache:', err);
-  }
 
-  return getCachedDocumentTemplates();
+      return getCachedDocumentTemplates();
+    },
+    { ttlMs: 120_000, tags: ['doc_templates'] }
+  );
 }
 
 export async function saveDocumentTemplates(
@@ -270,7 +276,7 @@ export async function saveDocumentTemplates(
 
   const { data: admins, error } = await supabaseClient
     .from('profiles')
-    .select('*')
+    .select('id, permissions, created_at')
     .eq('role', 'admin')
     .order('created_at', { ascending: true });
 
@@ -299,6 +305,7 @@ export async function saveDocumentTemplates(
     }
   }
 
+  revalidateCacheTag('doc_templates');
   return cleanConfig;
 }
 
@@ -417,44 +424,50 @@ export function getCachedCustomInvoiceRefs(): CustomInvoiceRefsStore {
 export async function fetchCustomInvoiceRefs(
   supabaseClient: SupabaseClient
 ): Promise<CustomInvoiceRefsStore> {
-  const local = getCachedCustomInvoiceRefs();
-  try {
-    const { data: admins, error } = await supabaseClient
-      .from('profiles')
-      .select('permissions, created_at')
-      .eq('role', 'admin')
-      .order('created_at', { ascending: true });
+  return cachedFetch(
+    'inv_refs:store',
+    async () => {
+      const local = getCachedCustomInvoiceRefs();
+      try {
+        const { data: admins, error } = await supabaseClient
+          .from('profiles')
+          .select('permissions, created_at')
+          .eq('role', 'admin')
+          .order('created_at', { ascending: true });
 
-    if (!error && admins) {
-      for (const admin of admins) {
-        const rawArr: string[] = Array.isArray(admin?.permissions) ? admin.permissions : [];
-        const found = rawArr.find(
-          (item) => typeof item === 'string' && item.startsWith(INV_REFS_PREFIX)
-        );
-        if (found) {
-          const parsed = normalizeCustomRefs(JSON.parse(found.slice(INV_REFS_PREFIX.length)));
-          const merged: CustomInvoiceRefsStore = {
-            patients: { ...parsed.patients, ...local.patients },
-            billings: { ...parsed.billings, ...local.billings },
-          };
-          // Cloud takes precedence if non-empty, while keeping any unsynced local keys
-          const resolved: CustomInvoiceRefsStore = {
-            patients: { ...merged.patients, ...parsed.patients },
-            billings: { ...merged.billings, ...parsed.billings },
-          };
-          try {
-            localStorage.setItem(CUSTOM_INV_REFS_KEY, JSON.stringify(resolved));
-          } catch {
-            // Ignore quota
+        if (!error && admins) {
+          for (const admin of admins) {
+            const rawArr: string[] = Array.isArray(admin?.permissions) ? admin.permissions : [];
+            const found = rawArr.find(
+              (item) => typeof item === 'string' && item.startsWith(INV_REFS_PREFIX)
+            );
+            if (found) {
+              const parsed = normalizeCustomRefs(JSON.parse(found.slice(INV_REFS_PREFIX.length)));
+              const merged: CustomInvoiceRefsStore = {
+                patients: { ...parsed.patients, ...local.patients },
+                billings: { ...parsed.billings, ...local.billings },
+              };
+              // Cloud takes precedence if non-empty, while keeping any unsynced local keys
+              const resolved: CustomInvoiceRefsStore = {
+                patients: { ...merged.patients, ...parsed.patients },
+                billings: { ...merged.billings, ...parsed.billings },
+              };
+              try {
+                localStorage.setItem(CUSTOM_INV_REFS_KEY, JSON.stringify(resolved));
+              } catch {
+                // Ignore quota
+              }
+              return resolved;
+            }
           }
-          return resolved;
         }
+      } catch (err) {
+        console.warn('Could not load custom invoice refs from Supabase, using local cache:', err);
       }
-    }
-  } catch (err) {
-    console.warn('Could not load custom invoice refs from Supabase, using local cache:', err);
-  }
-  return local;
+      return local;
+    },
+    { ttlMs: 120_000, tags: ['inv_refs'] }
+  );
 }
 
 export async function saveCustomInvoiceRefs(
@@ -471,7 +484,7 @@ export async function saveCustomInvoiceRefs(
   try {
     const { data: admins, error } = await supabaseClient
       .from('profiles')
-      .select('*')
+      .select('id, permissions, created_at')
       .eq('role', 'admin')
       .order('created_at', { ascending: true });
 
@@ -493,6 +506,7 @@ export async function saveCustomInvoiceRefs(
     console.warn('Saved custom invoice refs locally (cloud sync skipped):', err);
   }
 
+  revalidateCacheTag('inv_refs');
   return clean;
 }
 
@@ -1175,7 +1189,7 @@ function renderSignatureAndFootersPdf(
 // PUBLIC DOCUMENT EXPORTERS
 // ============================================================================
 
-export function exportPatientInvoicePDF(
+export async function exportPatientInvoicePDF(
   config: DocumentTemplatesConfig,
   params: {
     patient: any;
@@ -1184,10 +1198,14 @@ export function exportPatientInvoicePDF(
     invoiceDate?: string;
   }
 ) {
+  const [{ default: JsPDFCtor }, { default: autoTable }] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable'),
+  ]);
   const { patient, billings } = params;
   const pageFormat = config.layout.pageFormat || 'a5';
   const isA5 = pageFormat === 'a5';
-  const doc = new jsPDF({
+  const doc = new JsPDFCtor({
     orientation: config.layout.orientation,
     unit: 'mm',
     format: pageFormat,
@@ -1374,7 +1392,7 @@ export function exportPatientInvoicePDF(
   doc.save(`Facture_${safeNom}.pdf`);
 }
 
-export function exportPatientInvoiceExcel(
+export async function exportPatientInvoiceExcel(
   config: DocumentTemplatesConfig,
   params: {
     patient: any;
@@ -1383,6 +1401,7 @@ export function exportPatientInvoiceExcel(
     invoiceDate?: string;
   }
 ) {
+  const XLSX = await import('xlsx');
   const { patient, billings } = params;
   const parsedDate = params.invoiceDate ? parseClinicDate(params.invoiceDate) : new Date();
   const validDate = !isNaN(parsedDate.getTime()) ? parsedDate : new Date();
@@ -1487,7 +1506,8 @@ export function exportPatientInvoiceExcel(
     if (config.footer.footerLine2) wsData.push([config.footer.footerLine2]);
   }
 
-  const ws = XLSX.utils.aoa_to_sheet(wsData);
+  const sanitizedRows = wsData.map((row) => row.map((cell) => sanitizeSpreadsheetCell(cell)));
+  const ws = XLSX.utils.aoa_to_sheet(sanitizedRows);
   ws['!cols'] = [{ wch: 24 }, { wch: 36 }, { wch: 18 }, { wch: 18 }, { wch: 18 }];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Facture');
@@ -1495,7 +1515,7 @@ export function exportPatientInvoiceExcel(
   XLSX.writeFile(wb, `Facture_${safeNom}.xlsx`);
 }
 
-export function exportCareCalendarPDF(
+export async function exportCareCalendarPDF(
   config: DocumentTemplatesConfig,
   params: {
     patient: any;
@@ -1504,10 +1524,14 @@ export function exportCareCalendarPDF(
     therapists?: any[];
   }
 ) {
+  const [{ default: JsPDFCtor }, { default: autoTable }] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable'),
+  ]);
   const { patient, appointments, treatments = [] } = params;
   const pageFormat = config.layout.pageFormat || 'a5';
   const isA5 = pageFormat === 'a5';
-  const doc = new jsPDF({
+  const doc = new JsPDFCtor({
     orientation: config.layout.orientation,
     unit: 'mm',
     format: pageFormat,
@@ -1639,7 +1663,7 @@ export function exportCareCalendarPDF(
   doc.save(`Calendrier_Soins_${safeNom}.pdf`);
 }
 
-export function exportPatientReceiptPDF(
+export async function exportPatientReceiptPDF(
   config: DocumentTemplatesConfig,
   params: {
     patient: any;
@@ -1648,10 +1672,14 @@ export function exportPatientReceiptPDF(
     receiptNumber?: string;
   }
 ) {
+  const [{ default: JsPDFCtor }, { default: autoTable }] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable'),
+  ]);
   const { patient, billing, appointment } = params;
   const pageFormat = config.layout.pageFormat || 'a5';
   const isA5 = pageFormat === 'a5';
-  const doc = new jsPDF({
+  const doc = new JsPDFCtor({
     orientation: config.layout.orientation,
     unit: 'mm',
     format: pageFormat,

@@ -21,6 +21,11 @@ import {
   NewScheduledSessionInput,
 } from '../../lib/pathologyUtils';
 import { supabase } from '../../lib/supabaseClient';
+import {
+  pathologyFormSchema,
+  appointmentRequestSchema,
+  formatZodError,
+} from '../../lib/validationSchemas';
 
 interface NewPathologyModalProps {
   isOpen: boolean;
@@ -146,9 +151,32 @@ export function NewPathologyModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!motif.trim()) {
-      setFeedback({ type: 'error', text: 'Veuillez indiquer la nouvelle pathologie.' });
+    const parsedPath = pathologyFormSchema.safeParse({
+      motif,
+      nombre_seances_prescrites: canEditSessionCount ? Number(nombreSeances) : 10,
+      date_debut: dateDebut,
+      medecin_prescripteur: medecinPrescripteur,
+    });
+    if (!parsedPath.success) {
+      setFeedback({ type: 'error', text: formatZodError(parsedPath.error) });
       return;
+    }
+    if (scheduleNow) {
+      if (plannedSessions.length > 30) {
+        setFeedback({ type: 'error', text: 'Maximum 30 séances planifiées simultanément.' });
+        return;
+      }
+      for (const row of plannedSessions) {
+        const parsedRow = appointmentRequestSchema.safeParse({
+          date: row.date,
+          time: row.time,
+          motif: row.motif,
+        });
+        if (!parsedRow.success) {
+          setFeedback({ type: 'error', text: formatZodError(parsedRow.error) });
+          return;
+        }
+      }
     }
 
     setSaving(true);

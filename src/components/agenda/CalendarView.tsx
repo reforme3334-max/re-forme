@@ -27,6 +27,17 @@ import {
   buildRdvWhatsAppUrl,
 } from '@/lib/patientNotificationsService';
 import { syncPatientBackgroundReminders } from '@/lib/pwaServiceWorker';
+import {
+  appointmentFormSchema,
+  billingAmountSchema,
+  formatZodError,
+} from '@/lib/validationSchemas';
+import {
+  cachedFetch,
+  revalidateCacheTag,
+  shouldRunFocusRefetch,
+  markRefreshedNow,
+} from '@/lib/queryCache';
 
 interface Patient {
   id: string;
@@ -174,7 +185,7 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
       if (selectedAppointment) {
         const { data: rows, error } = await supabase
           .from('billings')
-          .select('*')
+          .select('id, patient_id, appointment_id, montant, type_paiement, statut, date_facturation')
           .eq('appointment_id', selectedAppointment.id)
           .order('date_facturation', { ascending: false });
 
@@ -199,23 +210,27 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     fetchBillingForAppointment();
   }, [selectedAppointment]);
 
+  // Load static/cached lists once on mount and throttle focus refetches
   useEffect(() => {
-    try {
-      sessionStorage.setItem('reforme_agenda_current_date', currentDate.toISOString());
-    } catch {}
-    fetchAppointments();
-    fetchPatients();
     fetchTherapists();
     fetchMotifs();
+    fetchPatients();
 
     const handleFocus = () => {
-      fetchAppointments();
-      fetchPatients();
+      if (shouldRunFocusRefetch('agenda:focus', 30_000)) {
+        fetchAppointments(false);
+        fetchPatients(true);
+      }
     };
-    const handlePainEvent = () => fetchAppointments();
+    const handlePainEvent = () => {
+      revalidateCacheTag('agenda_patients');
+      fetchAppointments(false);
+    };
     const handlePathologyEvent = () => {
-      fetchAppointments();
-      fetchPatients();
+      revalidateCacheTag('agenda_patients');
+      revalidateCacheTag('agenda_treatments');
+      fetchAppointments(true);
+      fetchPatients(true);
     };
     window.addEventListener('focus', handleFocus);
     window.addEventListener('reforme_pain_updated', handlePainEvent);
@@ -225,6 +240,14 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
       window.removeEventListener('reforme_pain_updated', handlePainEvent);
       window.removeEventListener('reforme_pathology_updated', handlePathologyEvent);
     };
+  }, []);
+
+  // Only re-fetch range-scoped appointments when navigating dates
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('reforme_agenda_current_date', currentDate.toISOString());
+    } catch {}
+    fetchAppointments(false);
   }, [currentDate]);
 
   const handleOpenPatientDossier = (patientId?: string) => {
@@ -241,22 +264,33 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     }
   };
 
-  const fetchTherapists = async () => {
-    const { data, error } = await supabase
-      .from('therapists')
-      .select('*')
-      .order('nom');
-    if (!error && data) {
-      setTherapists(data);
-    }
+  const fetchTherapists = async (forceRefresh = false) => {
+    const data = await cachedFetch(
+      'therapists:agenda',
+      async () => {
+        const { data: rows, error } = await supabase
+          .from('therapists')
+          .select('id, nom, prenom, specialite, email, tel')
+          .order('nom');
+        return !error && rows ? rows : [];
+      },
+      { ttlMs: 120_000, tags: ['therapists'], forceRefresh }
+    );
+    setTherapists(data);
+    return data;
   };
 
-  const fetchMotifs = async () => {
-    const { data, error } = await supabase.from('seance_motifs').select('nom');
-    if (!error && data) {
-      const dbMotifs = data.map(m => m.nom);
-      const allMotifs = Array.from(new Set([...MOTIFS_SEANCE, ...dbMotifs]));
-      setMotifs(allMotifs);
+  const fetchMotifs = async (forceRefresh = false) => {
+    const dbMotifs = await cachedFetch(
+      'seance_motifs:names',
+      async () => {
+        const { data, error } = await supabase.from('seance_motifs').select('nom');
+        return !error && data ? data.map((m) => m.nom) : null;
+      },
+      { ttlMs: 120_000, tags: ['motifs'], forceRefresh }
+    );
+    if (dbMotifs) {
+      setMotifs(Array.from(new Set([...MOTIFS_SEANCE, ...dbMotifs])));
     } else {
       setMotifs(MOTIFS_SEANCE);
     }
@@ -269,32 +303,58 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
       if (!motifs.some(m => m.toLowerCase() === part.toLowerCase())) {
         const { error } = await supabase.from('seance_motifs').insert([{ nom: part }]);
         if (!error) {
+          revalidateCacheTag('motifs');
           setMotifs(prev => [...prev, part]);
         }
       }
     }
   };
 
-  const fetchAppointments = async () => {
+  const fetchAppointments = async (forceRelations = false) => {
+    markRefreshedNow('agenda:focus');
     const startRange = subDays(currentDate, 35).toISOString();
     const endRange = addDays(currentDate, 35).toISOString();
 
-    // Manual robust fetch to handle serialized therapist IDs and manually join relations
     const { data: appData, error: appError } = await supabase
       .from('appointments')
-      .select('*')
+      .select('id, patient_id, treatment_id, therapist_id, date_heure, duree, statut, notes_seance, created_at')
       .gte('date_heure', startRange)
       .lte('date_heure', endRange);
     
     if (!appError && appData) {
-      const [{ data: patData }, { data: therData }, { data: treatData }] = await Promise.all([
-        supabase
-          .from('patients')
-          .select('id, nom, prenom, telephone, pathologie, nombre_seances, notes_antecedents, created_at, atcd, follow_up_status'),
-        supabase.from('therapists').select('id, nom, prenom'),
-        supabase
-          .from('treatments')
-          .select('id, patient_id, motif, nombre_seances_prescrites, date_debut, medecin_prescripteur, statut, created_at'),
+      const [patData, therData, treatData] = await Promise.all([
+        cachedFetch(
+          'agenda_patients:full',
+          async () => {
+            const { data } = await supabase
+              .from('patients')
+              .select('id, nom, prenom, telephone, pathologie, nombre_seances, notes_antecedents, created_at, atcd, follow_up_status')
+              .order('nom');
+            return data || [];
+          },
+          { ttlMs: 45_000, tags: ['agenda_patients'], forceRefresh: forceRelations }
+        ),
+        cachedFetch(
+          'therapists:agenda',
+          async () => {
+            const { data } = await supabase
+              .from('therapists')
+              .select('id, nom, prenom, specialite, email, tel')
+              .order('nom');
+            return data || [];
+          },
+          { ttlMs: 120_000, tags: ['therapists'], forceRefresh: forceRelations }
+        ),
+        cachedFetch(
+          'agenda_treatments:all',
+          async () => {
+            const { data } = await supabase
+              .from('treatments')
+              .select('id, patient_id, motif, nombre_seances_prescrites, date_debut, medecin_prescripteur, statut, created_at');
+            return data || [];
+          },
+          { ttlMs: 45_000, tags: ['agenda_treatments'], forceRefresh: forceRelations }
+        ),
       ]);
 
       if (treatData) setTreatments(treatData);
@@ -322,15 +382,19 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     }
   };
 
-  const fetchPatients = async () => {
-    const { data, error } = await supabase
-      .from('patients')
-      .select('id, nom, prenom, telephone, pathologie, nombre_seances, notes_antecedents, created_at')
-      .order('nom');
-
-    if (!error && data) {
-      setPatients(data);
-    }
+  const fetchPatients = async (forceRefresh = false) => {
+    const data = await cachedFetch(
+      'agenda_patients:full',
+      async () => {
+        const { data: rows, error } = await supabase
+          .from('patients')
+          .select('id, nom, prenom, telephone, pathologie, nombre_seances, notes_antecedents, created_at, atcd, follow_up_status')
+          .order('nom');
+        return !error && rows ? rows : [];
+      },
+      { ttlMs: 45_000, tags: ['agenda_patients'], forceRefresh }
+    );
+    setPatients(data);
   };
 
   const syncPatientAgendaReminders = async (patientId: string, patientName?: string) => {
@@ -392,9 +456,15 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
   const handleSaveAppointment = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    
-    if (!selectedDate || !selectedPatient) {
-      setErrorMsg("Veuillez sélectionner un patient.");
+
+    const parsedAppt = appointmentFormSchema.safeParse({
+      patientId: selectedPatient,
+      date: selectedDate,
+      time: newAppointmentTime,
+      motif: newAppointmentMotif,
+    });
+    if (!parsedAppt.success) {
+      setErrorMsg(formatZodError(parsedAppt.error));
       return;
     }
 
@@ -473,6 +543,16 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
 
   const handleUpdateAppointment = async () => {
     if (!selectedAppointment) return;
+    const parsedAppt = appointmentFormSchema.safeParse({
+      patientId: selectedAppointment.patient_id,
+      date: editDate,
+      time: editTime,
+      motif: editMotif,
+    });
+    if (!parsedAppt.success) {
+      setErrorMsg(formatZodError(parsedAppt.error));
+      return;
+    }
     setLoading(true);
     
     await ensureMotifExists(editMotif);
@@ -649,18 +729,32 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     if (!selectedAppointment) return;
 
     const rawAmount = parseFloat(billingAmount);
-    if (isNaN(rawAmount) || rawAmount < 0) {
-      setErrorMsg("Veuillez indiquer un montant valide.");
+    const parsedBill = billingAmountSchema.safeParse({
+      montant: rawAmount,
+      type_paiement: paymentType,
+    });
+    if (!parsedBill.success) {
+      setErrorMsg(formatZodError(parsedBill.error));
       return;
     }
-    const parsedAmount = roundMoney(rawAmount);
+    const parsedDateTime = appointmentFormSchema.safeParse({
+      patientId: selectedAppointment.patient_id,
+      date: editDate,
+      time: editTime,
+      motif: editMotif,
+    });
+    if (!parsedDateTime.success) {
+      setErrorMsg(formatZodError(parsedDateTime.error));
+      return;
+    }
+    const parsedAmount = roundMoney(parsedBill.data.montant);
 
     setLoading(true);
 
     // Check existing billing rows (array to safely clean up any accidental duplicates)
     const { data: existingRows } = await supabase
       .from('billings')
-      .select('*')
+      .select('id, statut, montant, type_paiement, date_facturation')
       .eq('appointment_id', selectedAppointment.id)
       .order('date_facturation', { ascending: false });
 
@@ -758,17 +852,35 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     if (!selectedAppointment) return;
 
     const rawAmount = parseFloat(billingAmount);
-    if (isNaN(rawAmount) || rawAmount <= 0) {
-      setErrorMsg("Veuillez indiquer un montant valide à payer.");
+    const parsedBill = billingAmountSchema.safeParse({
+      montant: rawAmount,
+      type_paiement: paymentType,
+    });
+    if (!parsedBill.success || parsedBill.data.montant <= 0) {
+      setErrorMsg(
+        !parsedBill.success
+          ? formatZodError(parsedBill.error)
+          : 'Veuillez indiquer un montant supérieur à 0.'
+      );
       return;
     }
-    const amount = roundMoney(rawAmount);
+    const parsedDateTime = appointmentFormSchema.safeParse({
+      patientId: selectedAppointment.patient_id,
+      date: editDate,
+      time: editTime,
+      motif: editMotif,
+    });
+    if (!parsedDateTime.success) {
+      setErrorMsg(formatZodError(parsedDateTime.error));
+      return;
+    }
+    const amount = roundMoney(parsedBill.data.montant);
 
     setLoading(true);
 
     const { data: existingRows } = await supabase
       .from('billings')
-      .select('*')
+      .select('id, statut, montant, type_paiement, date_facturation')
       .eq('appointment_id', selectedAppointment.id)
       .order('date_facturation', { ascending: false });
 

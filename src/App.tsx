@@ -1,22 +1,28 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { Layout } from './components/layout/Layout';
-import { Dashboard } from './pages/Dashboard';
-import { Agenda } from './pages/Agenda';
-import { Patients } from './pages/Patients';
-import { PatientDetail } from './pages/PatientDetail';
-import { PatientPortal } from './pages/PatientPortal';
-import { ClubPortal } from './pages/ClubPortal';
-import { LoginPage } from './pages/LoginPage';
-import { Settings } from './pages/Settings';
-import { Finance } from './pages/Finance';
 import { ProtectedRoute } from './components/auth/ProtectedRoute';
+
+const Dashboard = lazy(() => import('./pages/Dashboard').then((m) => ({ default: m.Dashboard })));
+const Agenda = lazy(() => import('./pages/Agenda').then((m) => ({ default: m.Agenda })));
+const Patients = lazy(() => import('./pages/Patients').then((m) => ({ default: m.Patients })));
+const PatientDetail = lazy(() => import('./pages/PatientDetail').then((m) => ({ default: m.PatientDetail })));
+const PatientPortal = lazy(() => import('./pages/PatientPortal').then((m) => ({ default: m.PatientPortal })));
+const ClubPortal = lazy(() => import('./pages/ClubPortal').then((m) => ({ default: m.ClubPortal })));
+const LoginPage = lazy(() => import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })));
+const Settings = lazy(() => import('./pages/Settings').then((m) => ({ default: m.Settings })));
+const Finance = lazy(() => import('./pages/Finance').then((m) => ({ default: m.Finance })));
 import { AppointmentNotificationsProvider } from './contexts/AppointmentNotificationsContext';
-import { supabase } from './lib/supabaseClient';
-import { resolveOrBindCollaboratorSession, isPrimaryAdminEmail } from './lib/teamUtils';
+import { supabase, clearStoredAuthSession } from './lib/supabaseClient';
+import {
+  resolveOrBindCollaboratorSession,
+  isPrimaryAdminEmail,
+  isEmailBlocked,
+} from './lib/teamUtils';
 import { isPatientSyntheticEmail } from './lib/patientAuthUtils';
-import { isClubSyntheticEmail } from './lib/clubPortalUtils';
+import { isClubSyntheticEmail, isRevokedClubProfile } from './lib/clubPortalUtils';
 import { SELECT_PATIENT_EVENT, SelectPatientEventDetail } from './lib/patientNavigation';
-import { Lock, Eye, EyeOff, CheckCircle, AlertCircle } from 'lucide-react';
+import { passwordChangeSchema, formatZodError } from './lib/validationSchemas';
+import { Lock, Eye, EyeOff, CheckCircle, AlertCircle, Activity } from 'lucide-react';
 import { Card, CardContent } from './components/ui/card';
 import { Button } from './components/ui/button';
 import { OfflineIndicator } from './components/pwa/OfflineIndicator';
@@ -66,6 +72,16 @@ export default function App() {
           }
           const userEmail = (session.user.email || '').toLowerCase();
           if (isClubSyntheticEmail(userEmail)) {
+            const prof = await resolveOrBindCollaboratorSession(supabase, {
+              id: session.user.id,
+              email: userEmail,
+            });
+            if (isRevokedClubProfile(prof)) {
+              clearStoredAuthSession();
+              await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+              window.location.hash = 'login';
+              return;
+            }
             window.location.hash = 'espace-club';
             return;
           }
@@ -73,14 +89,31 @@ export default function App() {
             window.location.hash = 'espace-patient';
             return;
           }
+          if (userEmail && !isPrimaryAdminEmail(userEmail)) {
+            const blocked = await isEmailBlocked(supabase, userEmail);
+            if (blocked) {
+              clearStoredAuthSession();
+              await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+              window.location.hash = 'login';
+              return;
+            }
+          }
           const prof = await resolveOrBindCollaboratorSession(supabase, {
             id: session.user.id,
             email: userEmail,
           });
+          if (prof?.__blocked || isRevokedClubProfile(prof)) {
+            clearStoredAuthSession();
+            await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+            window.location.hash = 'login';
+            return;
+          }
           if (prof?.role === 'admin' || isPrimaryAdminEmail(userEmail)) {
             window.location.hash = 'dashboard';
-          } else {
+          } else if (prof?.role === 'therapeute' || prof?.role === 'secretaire') {
             window.location.hash = 'agenda';
+          } else {
+            window.location.hash = 'login';
           }
         });
         return;
@@ -130,15 +163,15 @@ export default function App() {
     setRecoveryError('');
     setRecoverySuccess('');
 
-    const trimmed = recoveryPassword.trim();
-    if (trimmed.length < 6) {
-      setRecoveryError('Le nouveau mot de passe doit contenir au moins 6 caractères.');
+    const parsedPwd = passwordChangeSchema.safeParse({
+      password: recoveryPassword,
+      confirmPassword: recoveryConfirm,
+    });
+    if (!parsedPwd.success) {
+      setRecoveryError(formatZodError(parsedPwd.error));
       return;
     }
-    if (trimmed !== recoveryConfirm.trim()) {
-      setRecoveryError('Les deux mots de passe ne correspondent pas.');
-      return;
-    }
+    const trimmed = parsedPwd.data.password;
 
     setRecoveryLoading(true);
     try {
@@ -200,6 +233,8 @@ export default function App() {
               <img
                 src="/reforme-logo.png"
                 alt="ReForme Center"
+                decoding="async"
+                fetchPriority="high"
                 className="h-12 w-auto object-contain"
               />
             </div>
@@ -345,30 +380,39 @@ export default function App() {
     }
   };
 
+  const pageFallback = (
+    <div className="min-h-[60vh] flex flex-col items-center justify-center p-8">
+      <Activity className="h-8 w-8 text-mint-500 animate-pulse mb-3" />
+      <p className="text-sm text-slate-500 font-medium">Chargement...</p>
+    </div>
+  );
+
   if (currentRoute === 'login') {
     return (
-      <>
+      <Suspense fallback={pageFallback}>
         <LoginPage />
         <OfflineIndicator />
-      </>
+      </Suspense>
     );
   }
 
   return (
     <AppointmentNotificationsProvider>
-      {currentRoute === 'espace-patient' ? (
-        <ProtectedRoute allowedRoles={['patient', 'admin', 'therapeute', 'secretaire']}>
-          <PatientPortal />
-        </ProtectedRoute>
-      ) : currentRoute === 'espace-club' ? (
-        <ProtectedRoute allowedRoles={['club', 'admin', 'therapeute', 'secretaire']}>
-          <ClubPortal />
-        </ProtectedRoute>
-      ) : (
-        <Layout>
-          {renderContent()}
-        </Layout>
-      )}
+      <Suspense fallback={pageFallback}>
+        {currentRoute === 'espace-patient' ? (
+          <ProtectedRoute allowedRoles={['patient', 'admin', 'therapeute', 'secretaire']}>
+            <PatientPortal />
+          </ProtectedRoute>
+        ) : currentRoute === 'espace-club' ? (
+          <ProtectedRoute allowedRoles={['club', 'admin', 'therapeute', 'secretaire']}>
+            <ClubPortal />
+          </ProtectedRoute>
+        ) : (
+          <Layout>
+            {renderContent()}
+          </Layout>
+        )}
+      </Suspense>
       <OfflineIndicator />
     </AppointmentNotificationsProvider>
   );

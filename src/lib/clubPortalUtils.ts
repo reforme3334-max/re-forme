@@ -164,6 +164,28 @@ export async function resolveClubLoginCandidates(
     }
   };
 
+  try {
+    const { data: rpcRes, error: rpcErr } = await supabaseClient.rpc('resolve_club_login_rpc', {
+      p_identifier: stripInvisibleChars(rawIdentifier),
+    });
+    if (!rpcErr && rpcRes && typeof rpcRes === 'object') {
+      const rpcRevoked = Boolean((rpcRes as any).revoked);
+      const rpcMatchedName = String((rpcRes as any).matched_club_name || '');
+      const rpcEmails: string[] = Array.isArray((rpcRes as any).candidate_emails)
+        ? (rpcRes as any).candidate_emails
+            .map((e: any) => stripInvisibleChars(String(e || '')).toLowerCase())
+            .filter((e: string) => Boolean(e && e.includes('@')))
+        : [];
+      return {
+        candidateEmails: rpcRevoked ? [] : Array.from(new Set(rpcEmails)),
+        matchedClubName: rpcMatchedName,
+        revoked: rpcRevoked,
+      };
+    }
+  } catch {
+    // Fallback below if RPC is not yet deployed in Supabase
+  }
+
   let matchedClub: PartnerClub | undefined;
   let matchedClubName = '';
   let revoked = false;

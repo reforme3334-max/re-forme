@@ -28,7 +28,6 @@ import { MultiMonthPicker } from '../components/ui/MultiMonthPicker';
 import { PatientNameLink } from '../components/patients/PatientNameLink';
 import { ClubAccessModal } from '../components/clubs/ClubAccessModal';
 import { openClubPortalPreview } from '../lib/clubPortalUtils';
-import * as XLSX from 'xlsx';
 import {
   fetchAllRows,
   getBillDate,
@@ -60,6 +59,13 @@ import {
   saveBillingCustomInvoiceRef,
   getBillingDisplayReference,
 } from '../lib/documentTemplates';
+import {
+  sanitizeSpreadsheetRow,
+  partnerClubSchema,
+  expenseFormSchema,
+  billingAmountSchema,
+  formatZodError,
+} from '../lib/validationSchemas';
 
 export function Finance() {
   const [activeTab, setActiveTab] = useState<'recettes' | 'impayer' | 'clubs' | 'depenses'>('recettes');
@@ -81,6 +87,10 @@ export function Finance() {
   const [clubFilterInTables, setClubFilterInTables] = useState<string>('all');
   const [unpaidScope, setUnpaidScope] = useState<'global' | 'period'>('global');
   const [expandedClubName, setExpandedClubName] = useState<string | null>(null);
+  const FINANCE_PAGE_SIZE = 50;
+  const [unpaidPage, setUnpaidPage] = useState(1);
+  const [recettesPage, setRecettesPage] = useState(1);
+  const [expensesPage, setExpensesPage] = useState(1);
 
   // Inline feedback banner (replaces blocked window.alert)
   const [feedback, setFeedback] = useState<{ type: '' | 'success' | 'error'; text: string }>({
@@ -173,13 +183,13 @@ export function Finance() {
         await Promise.all([
           fetchAllRows(
             'billings',
-            '*, patients(id, nom, prenom, atcd), appointments(id, date_heure, statut)',
+            'id, patient_id, appointment_id, montant, type_paiement, statut, date_facturation, patients(id, nom, prenom, atcd), appointments(id, date_heure, statut)',
             {
               column: 'date_facturation',
               ascending: false,
             }
           ),
-          fetchAllRows('expenses', '*', { column: 'date', ascending: false }),
+          fetchAllRows('expenses', 'id, amount, category, description, date, created_at', { column: 'date', ascending: false }),
           fetchAllRows('patients', 'id, nom, prenom, telephone, atcd'),
           fetchAllRows('appointments', 'id, patient_id, statut, date_heure'),
           fetchDocumentTemplates(supabase),
@@ -410,7 +420,8 @@ export function Finance() {
     };
   }, [clubAccountingStats]);
 
-  const exportToExcel = () => {
+  const exportToExcel = async () => {
+    const XLSX = await import('xlsx');
     const rows: any[] = filteredBillings.map((bill) => {
       const date = getBillDate(bill);
       return {
@@ -434,7 +445,7 @@ export function Finance() {
       'Montant (DH)': displayedRecettesTotal,
     });
 
-    const ws = XLSX.utils.json_to_sheet(rows);
+    const ws = XLSX.utils.json_to_sheet(rows.map((r) => sanitizeSpreadsheetRow(r)));
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Recettes');
     XLSX.writeFile(
@@ -443,7 +454,8 @@ export function Finance() {
     );
   };
 
-  const exportClubStatementToExcel = (clubStat: (typeof clubAccountingStats)[number]) => {
+  const exportClubStatementToExcel = async (clubStat: (typeof clubAccountingStats)[number]) => {
+    const XLSX = await import('xlsx');
     const rows: any[] = clubStat.athletes.map((ath) => ({
       'Club Sportif': clubStat.name,
       'Joueur / Athlète': ath.fullName,
@@ -462,7 +474,7 @@ export function Finance() {
       'Reste à Payer Global (DH)': clubStat.totalUnpaid,
     });
 
-    const ws = XLSX.utils.json_to_sheet(rows);
+    const ws = XLSX.utils.json_to_sheet(rows.map((r) => sanitizeSpreadsheetRow(r)));
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Relevé Club');
     const safeName = clubStat.name.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -474,16 +486,25 @@ export function Finance() {
 
   const handleAddPartnerClubFromFinance = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanName = newClubData.name.trim();
-    if (!cleanName) return;
+    const parsedClub = partnerClubSchema.safeParse({
+      name: newClubData.name,
+      sport: newClubData.sport,
+      tarifConvention: newClubData.tarifConvention ? Number(newClubData.tarifConvention) : null,
+      note: newClubData.note,
+    });
+    if (!parsedClub.success) {
+      showNotice('error', formatZodError(parsedClub.error));
+      return;
+    }
+    const cleanName = parsedClub.data.name;
 
     setSavingClub(true);
     try {
       await upsertPartnerClub(supabase, {
         name: cleanName,
-        sport: newClubData.sport,
-        tarifConvention: newClubData.tarifConvention ? Number(newClubData.tarifConvention) : null,
-        note: newClubData.note.trim(),
+        sport: parsedClub.data.sport,
+        tarifConvention: parsedClub.data.tarifConvention ?? null,
+        note: parsedClub.data.note,
       });
       const updated = await fetchPartnerClubs(supabase, patientsList);
       setPartnerClubs(updated);
@@ -531,20 +552,31 @@ export function Finance() {
 
   const handleAddExpense = async (e: React.FormEvent) => {
     e.preventDefault();
+    const parsedExpense = expenseFormSchema.safeParse({
+      amount: Number(newExpense.amount),
+      category: newExpense.category,
+      description: newExpense.description,
+      date: newExpense.date,
+    });
+    if (!parsedExpense.success) {
+      showNotice('error', formatZodError(parsedExpense.error));
+      return;
+    }
+
     setIsSubmitting(true);
 
-    const cleanAmount = roundMoney(newExpense.amount);
+    const cleanAmount = roundMoney(parsedExpense.data.amount);
     const { data, error } = await supabase
       .from('expenses')
       .insert([
         {
           amount: cleanAmount,
-          category: newExpense.category,
-          description: newExpense.description,
-          date: newExpense.date,
+          category: parsedExpense.data.category,
+          description: parsedExpense.data.description,
+          date: parsedExpense.data.date,
         },
       ])
-      .select();
+      .select('id, amount, category, description, date, created_at');
 
     if (!error && data) {
       setExpenses([{ ...data[0], amount: roundMoney(data[0].amount) }, ...expenses]);
@@ -575,7 +607,7 @@ export function Finance() {
           date_facturation: new Date().toISOString(),
         })
         .eq('id', billId)
-        .select();
+        .select('id, appointment_id');
 
       if (billError) throw new Error('Erreur mise à jour facture: ' + billError.message);
 
@@ -628,11 +660,17 @@ export function Finance() {
     if (!editingBill || !isAdmin) return;
 
     const rawAmount = parseFloat(editBillForm.montant);
-    if (isNaN(rawAmount) || rawAmount < 0) {
-      showNotice('error', 'Veuillez saisir un montant valide.');
+    const parsedBill = billingAmountSchema.safeParse({
+      montant: rawAmount,
+      type_paiement: editBillForm.type_paiement,
+      statut: editBillForm.statut,
+      reference: editBillForm.reference,
+    });
+    if (!parsedBill.success) {
+      showNotice('error', formatZodError(parsedBill.error));
       return;
     }
-    const parsedAmount = roundMoney(rawAmount);
+    const parsedAmount = roundMoney(parsedBill.data.montant);
 
     setSavingBillEdit(true);
     try {
@@ -1348,7 +1386,14 @@ export function Finance() {
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {displayedUnpaid.length > 0 ? (
-                      displayedUnpaid.map((bill) => {
+                      displayedUnpaid
+                        .slice(
+                          (Math.min(unpaidPage, Math.max(1, Math.ceil(displayedUnpaid.length / FINANCE_PAGE_SIZE))) - 1) *
+                            FINANCE_PAGE_SIZE,
+                          Math.min(unpaidPage, Math.max(1, Math.ceil(displayedUnpaid.length / FINANCE_PAGE_SIZE))) *
+                            FINANCE_PAGE_SIZE
+                        )
+                        .map((bill) => {
                         const date = getBillDate(bill);
                         const linkedAppt = Array.isArray(bill.appointments)
                           ? bill.appointments[0]
@@ -1515,6 +1560,37 @@ export function Finance() {
                   )}
                 </table>
               </div>
+              {displayedUnpaid.length > FINANCE_PAGE_SIZE && (() => {
+                const totalPages = Math.ceil(displayedUnpaid.length / FINANCE_PAGE_SIZE);
+                const safePage = Math.min(unpaidPage, totalPages);
+                return (
+                  <div className="px-6 py-3 border-t border-slate-100 bg-slate-50/60 flex items-center justify-between text-xs text-slate-600">
+                    <span>
+                      Page {safePage} / {totalPages} ({displayedUnpaid.length} impayés)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={safePage <= 1}
+                        onClick={() => setUnpaidPage((p) => Math.max(1, p - 1))}
+                      >
+                        Précédent
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={safePage >= totalPages}
+                        onClick={() => setUnpaidPage((p) => Math.min(totalPages, p + 1))}
+                      >
+                        Suivant
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })()}
             </>
           )}
 
@@ -1566,7 +1642,14 @@ export function Finance() {
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {filteredBillings.length > 0 ? (
-                      filteredBillings.map((bill) => {
+                      filteredBillings
+                        .slice(
+                          (Math.min(recettesPage, Math.max(1, Math.ceil(filteredBillings.length / FINANCE_PAGE_SIZE))) - 1) *
+                            FINANCE_PAGE_SIZE,
+                          Math.min(recettesPage, Math.max(1, Math.ceil(filteredBillings.length / FINANCE_PAGE_SIZE))) *
+                            FINANCE_PAGE_SIZE
+                        )
+                        .map((bill) => {
                         const date = getBillDate(bill);
                         const linkedAppt = Array.isArray(bill.appointments)
                           ? bill.appointments[0]
@@ -1723,6 +1806,37 @@ export function Finance() {
                   )}
                 </table>
               </div>
+              {filteredBillings.length > FINANCE_PAGE_SIZE && (() => {
+                const totalPages = Math.ceil(filteredBillings.length / FINANCE_PAGE_SIZE);
+                const safePage = Math.min(recettesPage, totalPages);
+                return (
+                  <div className="px-6 py-3 border-t border-slate-100 bg-slate-50/60 flex items-center justify-between text-xs text-slate-600">
+                    <span>
+                      Page {safePage} / {totalPages} ({filteredBillings.length} règlements)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={safePage <= 1}
+                        onClick={() => setRecettesPage((p) => Math.max(1, p - 1))}
+                      >
+                        Précédent
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={safePage >= totalPages}
+                        onClick={() => setRecettesPage((p) => Math.min(totalPages, p + 1))}
+                      >
+                        Suivant
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })()}
             </>
           )}
 
@@ -1758,7 +1872,14 @@ export function Finance() {
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {filteredExpenses.length > 0 ? (
-                        filteredExpenses.map((expense) => (
+                        filteredExpenses
+                          .slice(
+                            (Math.min(expensesPage, Math.max(1, Math.ceil(filteredExpenses.length / FINANCE_PAGE_SIZE))) - 1) *
+                              FINANCE_PAGE_SIZE,
+                            Math.min(expensesPage, Math.max(1, Math.ceil(filteredExpenses.length / FINANCE_PAGE_SIZE))) *
+                              FINANCE_PAGE_SIZE
+                          )
+                          .map((expense) => (
                           <tr key={expense.id} className="hover:bg-slate-50 transition-colors">
                             <td className="px-6 py-4 text-slate-600">
                               {parseClinicDate(expense.date).toLocaleDateString('fr-FR')}
@@ -1796,6 +1917,37 @@ export function Finance() {
                     )}
                   </table>
                 </div>
+                {filteredExpenses.length > FINANCE_PAGE_SIZE && (() => {
+                  const totalPages = Math.ceil(filteredExpenses.length / FINANCE_PAGE_SIZE);
+                  const safePage = Math.min(expensesPage, totalPages);
+                  return (
+                    <div className="px-6 py-3 border-t border-slate-100 bg-slate-50/60 flex items-center justify-between text-xs text-slate-600">
+                      <span>
+                        Page {safePage} / {totalPages} ({filteredExpenses.length} dépenses)
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={safePage <= 1}
+                          onClick={() => setExpensesPage((p) => Math.max(1, p - 1))}
+                        >
+                          Précédent
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={safePage >= totalPages}
+                          onClick={() => setExpensesPage((p) => Math.min(totalPages, p + 1))}
+                        >
+                          Suivant
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })()}
               </>
             )}
         </div>

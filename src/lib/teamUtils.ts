@@ -1,6 +1,7 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { isPatientSyntheticEmail, stripInvisibleChars } from './patientAuthUtils';
 import { isClubSyntheticEmail, isClubProfile, isRevokedClubProfile } from './clubPortalUtils';
+import { revalidateCacheTag } from './queryCache';
 
 export const PRIMARY_ADMIN_EMAILS = ['admin@reforme.com', 'reforme3334@gmail.com'];
 export const OWNER_RECOVERY_EMAIL = 'reforme3334@gmail.com';
@@ -270,6 +271,17 @@ export async function isEmailBlocked(
   const cleanEmail = stripInvisibleChars(email || '').toLowerCase();
   if (!cleanEmail || isPrimaryAdminEmail(cleanEmail)) return false;
 
+  try {
+    const { data: rpcBlocked, error: rpcErr } = await supabaseClient.rpc('is_email_blocked_rpc', {
+      p_email: cleanEmail,
+    });
+    if (!rpcErr && typeof rpcBlocked === 'boolean') {
+      return rpcBlocked;
+    }
+  } catch {
+    // Fallback below if RPC is not yet created in Supabase
+  }
+
   const { data: admins, error } = await supabaseClient
     .from('profiles')
     .select('permissions')
@@ -303,6 +315,20 @@ export async function resolveStaffLoginCandidates(
   const targetEmails = isPrimaryAdminEmail(cleanEmail)
     ? Array.from(new Set([cleanEmail, ...PRIMARY_ADMIN_EMAILS]))
     : [cleanEmail];
+
+  try {
+    const { data: rpcEmails, error: rpcErr } = await supabaseClient.rpc(
+      'resolve_staff_login_emails_rpc',
+      { p_identifier: cleanEmail }
+    );
+    if (!rpcErr && Array.isArray(rpcEmails) && rpcEmails.length > 0) {
+      for (const e of rpcEmails) add(e);
+      for (const tEmail of targetEmails) add(tEmail);
+      return candidates;
+    }
+  } catch {
+    // Fallback below if RPC is not yet created in Supabase
+  }
 
   try {
     const { data: staffRows } = await supabaseClient
@@ -356,7 +382,7 @@ export async function blockCollaboratorEmail(
 
   const { data: allStaffProfiles, error: fetchError } = await supabaseClient
     .from('profiles')
-    .select('*')
+    .select('id, role, permissions, email, created_at')
     .neq('role', 'patient')
     .order('created_at', { ascending: true });
 
@@ -410,6 +436,8 @@ export async function blockCollaboratorEmail(
     .eq('id', primaryAdmin.id);
 
   if (updateError) throw updateError;
+  revalidateCacheTag('team_profiles');
+  revalidateCacheTag('auth_guard');
 }
 
 /**
@@ -424,7 +452,7 @@ export async function unblockCollaboratorEmail(
 
   const { data: admins, error } = await supabaseClient
     .from('profiles')
-    .select('*')
+    .select('id, permissions')
     .eq('role', 'admin');
 
   if (error || !admins) throw error || new Error('Impossible de charger le profil administrateur.');
@@ -446,6 +474,8 @@ export async function unblockCollaboratorEmail(
       if (updErr) throw updErr;
     }
   }
+  revalidateCacheTag('team_profiles');
+  revalidateCacheTag('auth_guard');
 }
 
 /**
@@ -568,7 +598,7 @@ export async function upsertPendingCollaboratorInAdmin(
 
   const { data: admins, error: fetchError } = await supabaseClient
     .from('profiles')
-    .select('*')
+    .select('id, permissions, created_at')
     .eq('role', 'admin')
     .order('created_at', { ascending: true });
 
@@ -620,6 +650,7 @@ export async function upsertPendingCollaboratorInAdmin(
     .eq('id', primaryAdmin.id);
 
   if (updateError) throw updateError;
+  revalidateCacheTag('team_profiles');
 }
 
 /**
@@ -634,7 +665,7 @@ export async function removePendingCollaboratorFromAdmin(
 
   const { data: admins, error: fetchError } = await supabaseClient
     .from('profiles')
-    .select('*')
+    .select('id, permissions')
     .eq('role', 'admin');
 
   if (fetchError || !admins) return;
@@ -840,7 +871,7 @@ export async function ensureStaffAuthAccountForRecovery(
 
   if (!isAuthorizedStaff) {
     const [{ data: staffProfiles }, { data: therapists }] = await Promise.all([
-      supabaseClient.from('profiles').select('*').neq('role', 'patient'),
+      supabaseClient.from('profiles').select('id, role, permissions, email, created_at').neq('role', 'patient'),
       supabaseClient.from('therapists').select('email'),
     ]);
 
@@ -870,11 +901,10 @@ export async function ensureStaffAuthAccountForRecovery(
   // Generate an unguessable 32-byte random secret so if the Auth account did not exist yet,
   // it is created safely and ONLY the inbox owner can set the password via the recovery email.
   const bytes = new Uint8Array(24);
-  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+    throw new Error('Générateur cryptographique sécurisé indisponible sur cet appareil.');
   }
+  crypto.getRandomValues(bytes);
   const randomSecret =
     'Rf!' +
     Array.from(bytes)
@@ -928,7 +958,7 @@ export async function resolveOrBindCollaboratorSession(
 
   const { data: existingProfile, error: existingErr } = await supabaseClient
     .from('profiles')
-    .select('*')
+    .select('id, role, permissions, email, created_at')
     .eq('id', authUser.id)
     .maybeSingle();
 
@@ -995,6 +1025,24 @@ export async function resolveOrBindCollaboratorSession(
   }
 
   // Non-patient email with NO staff profile yet (either missing row OR default `role: 'patient'` row):
+  // First attempt server-side SECURITY DEFINER binding (handles first-time login under strict RLS)
+  try {
+    const { data: boundRpc, error: boundRpcErr } = await supabaseClient.rpc(
+      'bind_authenticated_staff_profile_rpc'
+    );
+    if (!boundRpcErr && boundRpc) {
+      if (boundRpc.__blocked) {
+        return { __blocked: true };
+      }
+      if (boundRpc.role && boundRpc.role !== 'patient') {
+        await removePendingCollaboratorFromAdmin(supabaseClient, cleanEmail).catch(() => {});
+        return boundRpc;
+      }
+    }
+  } catch {
+    // Fallback below if RPC is not yet deployed
+  }
+
   // Check 1: Primary clinic administrator emails (`admin@reforme.com` / `reforme3334@gmail.com`)
   if (isPrimaryAdminEmail(cleanEmail)) {
     const adminPerms = buildProfilePermissionsArray(
@@ -1016,7 +1064,7 @@ export async function resolveOrBindCollaboratorSession(
     const { data: upsertedAdmin, error: adminUpsertErr } = await supabaseClient
       .from('profiles')
       .upsert([adminRow])
-      .select('*')
+      .select('id, role, permissions, email, created_at')
       .maybeSingle();
 
     if (!adminUpsertErr) {
@@ -1029,7 +1077,7 @@ export async function resolveOrBindCollaboratorSession(
   // Check 2: Pre-authorized collaborator in `__pending_collab` registry
   const { data: adminRows } = await supabaseClient
     .from('profiles')
-    .select('*')
+    .select('id, role, permissions, email, created_at')
     .eq('role', 'admin');
 
   const pendingList = extractPendingCollaborators(adminRows || []);
@@ -1056,7 +1104,7 @@ export async function resolveOrBindCollaboratorSession(
     const { data: upserted, error: upsertErr } = await supabaseClient
       .from('profiles')
       .upsert([newRow])
-      .select('*')
+      .select('id, role, permissions, email, created_at')
       .maybeSingle();
 
     if (!upsertErr) {
@@ -1069,7 +1117,7 @@ export async function resolveOrBindCollaboratorSession(
   // Check 3: Registered practitioner in `public.therapists` matching this email
   const { data: matchedTherapists } = await supabaseClient
     .from('therapists')
-    .select('*')
+    .select('id, nom, prenom, tel, email')
     .ilike('email', cleanEmail);
 
   if (matchedTherapists && matchedTherapists.length > 0) {
@@ -1095,7 +1143,7 @@ export async function resolveOrBindCollaboratorSession(
     const { data: upsertedTh, error: thUpsertErr } = await supabaseClient
       .from('profiles')
       .upsert([thRow])
-      .select('*')
+      .select('id, role, permissions, email, created_at')
       .maybeSingle();
 
     if (!thUpsertErr) {

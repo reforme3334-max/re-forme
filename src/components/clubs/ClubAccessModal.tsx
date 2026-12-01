@@ -22,6 +22,7 @@ import {
   openClubPortalPreview,
 } from '../../lib/clubPortalUtils';
 import { supabase, supabaseUrl, supabaseAnonKey } from '../../lib/supabaseClient';
+import { clubAccessSchema, formatZodError } from '../../lib/validationSchemas';
 
 interface ClubAccessModalProps {
   isOpen: boolean;
@@ -33,9 +34,15 @@ interface ClubAccessModalProps {
 
 function generateReadablePassword(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  const randomValues = new Uint32Array(8);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(randomValues);
+  } else {
+    throw new Error('Générateur cryptographique sécurisé indisponible.');
+  }
   let suffix = '';
-  for (let i = 0; i < 6; i++) {
-    suffix += chars.charAt(Math.floor(Math.random() * chars.length));
+  for (let i = 0; i < randomValues.length; i++) {
+    suffix += chars.charAt(randomValues[i] % chars.length);
   }
   return `Club-${suffix}`;
 }
@@ -78,6 +85,15 @@ export function ClubAccessModal({
     e.preventDefault();
     setError('');
     setSuccessInfo(null);
+    const parsed = clubAccessSchema.safeParse({
+      loginId,
+      password,
+    });
+    if (!parsed.success) {
+      setError(formatZodError(parsed.error));
+      return;
+    }
+
     setSaving(true);
 
     try {
@@ -86,8 +102,8 @@ export function ClubAccessModal({
         supabaseUrl,
         supabaseAnonKey,
         club,
-        loginIdentifier: loginId,
-        rawPassword: password,
+        loginIdentifier: parsed.data.loginId,
+        rawPassword: parsed.data.password,
       });
 
       setLoginId(res.loginId);

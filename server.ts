@@ -9,6 +9,20 @@ import { createRequire } from 'module';
 import type webpushTypes from 'web-push';
 import { createClient } from '@supabase/supabase-js';
 import type { SupabaseClient, User } from '@supabase/supabase-js';
+import {
+  UUID_REGEX,
+  formatZodError,
+  sanitizeRelativeAppUrl,
+  pushSubscriptionSchema,
+  pushSubscribeBodySchema,
+  pushUnsubscribeBodySchema,
+  pushRotateBodySchema,
+  pushSendBodySchema,
+  pushStaffSubscribeBodySchema,
+  pushStaffUnsubscribeBodySchema,
+  pushStaffNotifyBodySchema,
+  pushSyncRemindersBodySchema,
+} from './src/lib/validationSchemas';
 
 const require = createRequire(import.meta.url);
 const webpush = require('web-push') as typeof webpushTypes;
@@ -17,12 +31,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const SUPABASE_URL = process.env.SUPABASE_URL || 'https://tcoetmkdirgvweqvrdzn.supabase.co';
-const SUPABASE_ANON_KEY =
-  process.env.SUPABASE_ANON_KEY || 'sb_publishable_4auIo4JL0y9_1eYR0ZiRnw_zkH6iQGJ';
+const SUPABASE_URL = (process.env.SUPABASE_URL || 'https://tcoetmkdirgvweqvrdzn.supabase.co').trim();
+const SUPABASE_ANON_KEY = (
+  process.env.SUPABASE_ANON_KEY || 'sb_publishable_4auIo4JL0y9_1eYR0ZiRnw_zkH6iQGJ'
+).trim();
 
 const PRIMARY_ADMIN_EMAILS = ['admin@reforme.com', 'reforme3334@gmail.com'];
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PUSH_STORE_PATH = path.join(__dirname, '.reforme-push-store.json');
 const STAFF_PUSH_TAG_PREFIX = '__staff_push:';
 
@@ -48,65 +62,20 @@ function getVapidConfig() {
   };
 }
 
-function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  if (
-    h === 'localhost' ||
-    h === '0.0.0.0' ||
-    h === '::1' ||
-    h === '[::1]' ||
-    h.endsWith('.local') ||
-    h.endsWith('.internal')
-  ) {
-    return true;
-  }
-  if (/^127\./.test(h) || /^10\./.test(h) || /^169\.254\./.test(h) || /^192\.168\./.test(h)) {
-    return true;
-  }
-  const m172 = h.match(/^172\.(\d{1,3})\./);
-  if (m172) {
-    const oct = Number(m172[1]);
-    if (oct >= 16 && oct <= 31) return true;
-  }
-  return false;
-}
-
 function validatePushSubscription(sub: any): {
   endpoint: string;
   keys: { p256dh: string; auth: string };
 } | null {
-  if (!sub || typeof sub !== 'object') return null;
-  if (typeof sub.endpoint !== 'string' || sub.endpoint.length < 10 || sub.endpoint.length > 2048) {
-    return null;
-  }
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(sub.endpoint);
-  } catch {
-    return null;
-  }
-  if (parsedUrl.protocol !== 'https:' || isPrivateOrLoopbackHost(parsedUrl.hostname)) {
-    return null;
-  }
-  if (!sub.keys || typeof sub.keys !== 'object') return null;
-  const p256dh = typeof sub.keys.p256dh === 'string' ? sub.keys.p256dh.trim() : '';
-  const auth = typeof sub.keys.auth === 'string' ? sub.keys.auth.trim() : '';
-  if (!p256dh || !auth || p256dh.length > 512 || auth.length > 512) {
-    return null;
-  }
+  const parsed = pushSubscriptionSchema.safeParse(sub);
+  if (!parsed.success) return null;
   return {
-    endpoint: parsedUrl.toString(),
-    keys: { p256dh, auth },
+    endpoint: new URL(parsed.data.endpoint).toString(),
+    keys: parsed.data.keys,
   };
 }
 
 function sanitizeRelativeUrl(rawUrl: unknown): string {
-  if (typeof rawUrl !== 'string') return '/#espace-patient';
-  const trimmed = rawUrl.trim();
-  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) {
-    return '/#espace-patient';
-  }
-  return trimmed.slice(0, 256);
+  return sanitizeRelativeAppUrl(rawUrl, '/#espace-patient');
 }
 
 function normalizePhoneTail(phone?: string | null): string {
@@ -148,12 +117,16 @@ async function verifySupabaseAuth(req: Request): Promise<{
   return { user: data.user, client: userClient };
 }
 
-async function isClinicStaffUser(client: SupabaseClient, user: User): Promise<boolean> {
+type ActorRole = 'admin' | 'therapeute' | 'secretaire' | 'patient' | 'club' | 'blocked';
+
+async function getAuthenticatedActorRole(
+  client: SupabaseClient,
+  user: User
+): Promise<ActorRole> {
   const email = (user.email || '').trim().toLowerCase();
-  if (PRIMARY_ADMIN_EMAILS.includes(email)) return true;
-  if (email.endsWith('@patient.reforme.center') || email.endsWith('@club.reforme.center')) {
-    return false;
-  }
+  if (PRIMARY_ADMIN_EMAILS.includes(email)) return 'admin';
+  if (email.endsWith('@patient.reforme.center')) return 'patient';
+  if (email.endsWith('@club.reforme.center')) return 'club';
 
   const { data: profile } = await client
     .from('profiles')
@@ -161,12 +134,31 @@ async function isClinicStaffUser(client: SupabaseClient, user: User): Promise<bo
     .eq('id', user.id)
     .maybeSingle();
 
-  if (!profile) return false;
+  if (!profile) return 'blocked';
   const perms: string[] = Array.isArray(profile.permissions) ? profile.permissions : [];
-  if (perms.some((p) => typeof p === 'string' && p.startsWith('__blocked'))) {
-    return false;
+  if (
+    perms.some(
+      (p) =>
+        typeof p === 'string' &&
+        (p.startsWith('__blocked') || p.startsWith('__club_revoked:'))
+    )
+  ) {
+    return 'blocked';
+  }
+  if (perms.some((p) => typeof p === 'string' && p.startsWith('__club_id:'))) {
+    return 'club';
   }
   const role = String(profile.role || '').toLowerCase();
+  if (role === 'admin' || role === 'therapeute' || role === 'secretaire') {
+    return role;
+  }
+  if (role === 'patient') return 'patient';
+  if (role === 'club') return 'club';
+  return 'blocked';
+}
+
+async function isClinicStaffUser(client: SupabaseClient, user: User): Promise<boolean> {
+  const role = await getAuthenticatedActorRole(client, user);
   return role === 'admin' || role === 'therapeute' || role === 'secretaire';
 }
 
@@ -745,10 +737,47 @@ async function runBackgroundReminderTick(): Promise<void> {
   }
 }
 
+function createSlidingWindowRateLimiter(maxRequests: number, windowMs: number) {
+  const buckets = new Map<string, number[]>();
+  return (req: Request, res: Response, next: () => void) => {
+    const ip =
+      String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+        .split(',')[0]
+        .trim() || 'unknown';
+    const now = Date.now();
+    const recent = (buckets.get(ip) || []).filter((ts) => now - ts < windowMs);
+    if (recent.length >= maxRequests) {
+      res.status(429).json({ error: 'Trop de requêtes. Veuillez réessayer dans quelques instants.' });
+      return;
+    }
+    recent.push(now);
+    buckets.set(ip, recent);
+    if (buckets.size > 2000) {
+      for (const [k, list] of buckets.entries()) {
+        if (list.every((ts) => now - ts >= windowMs)) buckets.delete(k);
+      }
+    }
+    next();
+  };
+}
+
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   const httpServer = http.createServer(app);
+
+  // Baseline security headers (keep iframe embeddable — no X-Frame-Options)
+  app.use((_req: Request, res: Response, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    next();
+  });
+
   app.use(express.json({ limit: '100kb' }));
+  app.use('/api/push', createSlidingWindowRateLimiter(80, 60_000));
+  const rotateRateLimiter = createSlidingWindowRateLimiter(15, 60_000);
 
   app.get('/api/push/vapid-public-key', (_req: Request, res: Response) => {
     const vapid = getVapidConfig();
@@ -818,13 +847,13 @@ async function startServer() {
         return;
       }
 
-      const patientId = typeof req.body?.patientId === 'string' ? req.body.patientId.trim() : '';
-      if (!UUID_REGEX.test(patientId)) {
-        res.status(400).json({ error: 'Identifiant patient invalide.' });
+      const parsed = pushSubscribeBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error, 'Souscription Web Push invalide.') });
         return;
       }
-
-      const validatedSub = validatePushSubscription(req.body?.subscription);
+      const { patientId } = parsed.data;
+      const validatedSub = validatePushSubscription(parsed.data.subscription);
       if (!validatedSub) {
         res.status(400).json({ error: 'Souscription Web Push invalide.' });
         return;
@@ -881,12 +910,12 @@ async function startServer() {
         return;
       }
 
-      const patientId = typeof req.body?.patientId === 'string' ? req.body.patientId.trim() : '';
-      const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : '';
-      if (!UUID_REGEX.test(patientId) || !endpoint) {
-        res.status(400).json({ error: 'Paramètres invalides.' });
+      const parsed = pushUnsubscribeBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error, 'Paramètres invalides.') });
         return;
       }
+      const { patientId, endpoint } = parsed.data;
 
       const { data: patient } = await auth.client
         .from('patients')
@@ -918,6 +947,67 @@ async function startServer() {
     }
   });
 
+  app.post('/api/push/rotate', rotateRateLimiter, (req: Request, res: Response) => {
+    try {
+      const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+      if (fetchSite === 'cross-site') {
+        res.status(403).json({ error: 'Origine cross-site non autorisée.' });
+        return;
+      }
+
+      const parsed = pushRotateBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error, 'Paramètres de rotation invalides.') });
+        return;
+      }
+      const oldEndpoint = new URL(parsed.data.oldEndpoint).toString();
+      const validatedNew = validatePushSubscription(parsed.data.subscription);
+      if (!validatedNew) {
+        res.status(400).json({ error: 'Paramètres de rotation invalides.' });
+        return;
+      }
+
+      const userAgent =
+        typeof req.headers['user-agent'] === 'string'
+          ? req.headers['user-agent'].slice(0, 200)
+          : undefined;
+      const nowIso = new Date().toISOString();
+
+      const store = loadPushStore();
+      let rotated = false;
+
+      for (const pid of Object.keys(store.patientSubscriptions)) {
+        const list = store.patientSubscriptions[pid] || [];
+        if (list.some((s) => s.endpoint === oldEndpoint)) {
+          store.patientSubscriptions[pid] = list
+            .filter((s) => s.endpoint !== oldEndpoint && s.endpoint !== validatedNew.endpoint)
+            .concat([{ ...validatedNew, createdAt: nowIso, userAgent }])
+            .slice(-10);
+          rotated = true;
+        }
+      }
+
+      for (const uid of Object.keys(store.staffSubscriptions)) {
+        const list = store.staffSubscriptions[uid] || [];
+        if (list.some((s) => s.endpoint === oldEndpoint)) {
+          store.staffSubscriptions[uid] = list
+            .filter((s) => s.endpoint !== oldEndpoint && s.endpoint !== validatedNew.endpoint)
+            .concat([{ ...validatedNew, createdAt: nowIso, userAgent }])
+            .slice(-8);
+          rotated = true;
+        }
+      }
+
+      if (rotated) {
+        savePushStore(store);
+      }
+
+      res.json({ success: true });
+    } catch {
+      res.status(500).json({ error: 'Erreur lors de la rotation de souscription push.' });
+    }
+  });
+
   app.post('/api/push/send', async (req: Request, res: Response) => {
     try {
       const auth = await verifySupabaseAuth(req);
@@ -929,6 +1019,12 @@ async function startServer() {
       const isStaff = await isClinicStaffUser(auth.client, auth.user);
       if (!isStaff) {
         res.status(403).json({ error: 'Seule équipe du cabinet peut envoyer une notification push.' });
+        return;
+      }
+
+      const parsed = pushSendBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error, 'patientId, title et body sont obligatoires.') });
         return;
       }
 
@@ -944,19 +1040,9 @@ async function startServer() {
         return;
       }
 
-      const patientId = typeof req.body?.patientId === 'string' ? req.body.patientId.trim() : '';
-      const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 140) : '';
-      const body = typeof req.body?.body === 'string' ? req.body.body.trim().slice(0, 500) : '';
-      const tag =
-        typeof req.body?.tag === 'string' && req.body.tag.trim()
-          ? req.body.tag.trim().slice(0, 80)
-          : `reforme-${Date.now()}`;
-      const url = sanitizeRelativeUrl(req.body?.url);
-
-      if (!UUID_REGEX.test(patientId) || !title || !body) {
-        res.status(400).json({ error: 'patientId, title et body sont obligatoires.' });
-        return;
-      }
+      const { patientId, title, body } = parsed.data;
+      const tag = parsed.data.tag || `reforme-${Date.now()}`;
+      const url = sanitizeRelativeUrl(parsed.data.url);
 
       const { data: patient } = await auth.client
         .from('patients')
@@ -1053,7 +1139,12 @@ async function startServer() {
         res.status(403).json({ error: 'Accès réservé à l’équipe du cabinet.' });
         return;
       }
-      const validatedSub = validatePushSubscription(req.body?.subscription);
+      const parsed = pushStaffSubscribeBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error, 'Souscription Web Push invalide.') });
+        return;
+      }
+      const validatedSub = validatePushSubscription(parsed.data.subscription);
       if (!validatedSub) {
         res.status(400).json({ error: 'Souscription Web Push invalide.' });
         return;
@@ -1097,11 +1188,12 @@ async function startServer() {
         res.status(403).json({ error: 'Accès réservé à l’équipe du cabinet.' });
         return;
       }
-      const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : '';
-      if (!endpoint) {
-        res.status(400).json({ error: 'Endpoint manquant.' });
+      const parsed = pushStaffUnsubscribeBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error, 'Endpoint invalide.') });
         return;
       }
+      const endpoint = parsed.data.endpoint;
 
       const updated = await saveStaffSubscriptionsForUser(auth.client, auth.user.id, (current) =>
         current.filter((item) => item.endpoint !== endpoint)
@@ -1124,11 +1216,24 @@ async function startServer() {
         return;
       }
 
-      const isStaff = await isClinicStaffUser(auth.client, auth.user);
-      const alertType = typeof req.body?.alertType === 'string' ? req.body.alertType.trim() : 'rdv_request';
+      const actorRole = await getAuthenticatedActorRole(auth.client, auth.user);
+      if (actorRole === 'blocked' || actorRole === 'club') {
+        res.status(403).json({ error: 'Accès non autorisé pour ce profil.' });
+        return;
+      }
+
+      const parsed = pushStaffNotifyBodySchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error, 'Charge utile de notification invalide.') });
+        return;
+      }
+
+      const isStaff =
+        actorRole === 'admin' || actorRole === 'therapeute' || actorRole === 'secretaire';
+      const { alertType } = parsed.data;
       const allowedPatientAlertTypes = ['rdv_request', 'reschedule_request', 'eva_alert'];
 
-      if (!isStaff && !allowedPatientAlertTypes.includes(alertType)) {
+      if (!isStaff && (actorRole !== 'patient' || !allowedPatientAlertTypes.includes(alertType))) {
         res.status(403).json({ error: 'Type de notification non autorisé.' });
         return;
       }
@@ -1139,19 +1244,10 @@ async function startServer() {
         return;
       }
 
-      const title =
-        typeof req.body?.title === 'string' && req.body.title.trim()
-          ? req.body.title.trim().slice(0, 140)
-          : 'Nouvelle demande ReForme Center';
-      const body =
-        typeof req.body?.body === 'string' && req.body.body.trim()
-          ? req.body.body.trim().slice(0, 500)
-          : 'Un patient vient d’envoyer une demande sur son portail.';
-      const url = sanitizeRelativeUrl(req.body?.url || '/#agenda');
-      const tag =
-        typeof req.body?.tag === 'string' && req.body.tag.trim()
-          ? req.body.tag.trim().slice(0, 80)
-          : `staff-${alertType}-${Date.now()}`;
+      const title = parsed.data.title || 'Nouvelle demande ReForme Center';
+      const body = parsed.data.body || 'Un patient vient d’envoyer une demande sur son portail.';
+      const url = sanitizeRelativeUrl(parsed.data.url || '/#agenda');
+      const tag = parsed.data.tag || `staff-${alertType}-${Date.now()}`;
 
       const staffSubs = await collectAllStaffSubscriptions(isStaff ? auth.client : undefined);
       if (staffSubs.length === 0) {
@@ -1195,17 +1291,21 @@ async function startServer() {
         return;
       }
 
-      const isStaff = await isClinicStaffUser(auth.client, auth.user);
-      const rawItems = Array.isArray(req.body?.items)
-        ? req.body.items
-        : req.body?.patientId
-        ? [req.body]
-        : [];
-
-      if (rawItems.length === 0) {
-        res.status(400).json({ error: 'Aucun rappel à synchroniser.' });
+      const actorRole = await getAuthenticatedActorRole(auth.client, auth.user);
+      if (actorRole === 'blocked' || actorRole === 'club') {
+        res.status(403).json({ error: 'Accès non autorisé pour ce profil.' });
         return;
       }
+
+      const parsed = pushSyncRemindersBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error, 'Aucun rappel valide à synchroniser.') });
+        return;
+      }
+
+      const isStaff =
+        actorRole === 'admin' || actorRole === 'therapeute' || actorRole === 'secretaire';
+      const rawItems = 'items' in parsed.data ? parsed.data.items : [parsed.data];
 
       if (!isStaff && rawItems.length > 1) {
         res.status(403).json({ error: 'Synchronisation multiple réservée à l’équipe.' });
@@ -1215,9 +1315,8 @@ async function startServer() {
       const store = loadPushStore();
       let syncedCount = 0;
 
-      for (const item of rawItems.slice(0, 150)) {
-        const patientId = typeof item?.patientId === 'string' ? item.patientId.trim() : '';
-        if (!UUID_REGEX.test(patientId)) continue;
+      for (const item of rawItems) {
+        const patientId = item.patientId;
 
         if (!isStaff) {
           const { data: patRow } = await auth.client
@@ -1230,36 +1329,17 @@ async function startServer() {
           }
         }
 
-        const patientName =
-          typeof item?.patientName === 'string'
-            ? item.patientName.trim().slice(0, 80)
-            : 'Patient';
-        const evaLoggedDate =
-          typeof item?.evaLoggedDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.evaLoggedDate)
-            ? item.evaLoggedDate
-            : undefined;
-        const appts: ScheduledAppointmentItem[] = Array.isArray(item?.appointments)
-          ? item.appointments
-              .filter(
-                (a: any) =>
-                  a &&
-                  typeof a.id === 'string' &&
-                  typeof a.date_heure === 'string' &&
-                  !isNaN(new Date(a.date_heure).getTime())
-              )
-              .slice(0, 20)
-              .map((a: any) => ({
-                id: String(a.id).slice(0, 64),
-                date_heure: String(a.date_heure).slice(0, 40),
-                statut: String(a.statut || 'Programmé').slice(0, 32),
-                motif: typeof a.motif === 'string' ? a.motif.slice(0, 100) : undefined,
-              }))
-          : [];
+        const appts: ScheduledAppointmentItem[] = (item.appointments || []).map((a) => ({
+          id: a.id,
+          date_heure: a.date_heure,
+          statut: a.statut || 'Programmé',
+          motif: a.motif,
+        }));
 
         store.patientReminders[patientId] = {
           patientId,
-          patientName,
-          evaLoggedDate,
+          patientName: item.patientName || 'Patient',
+          evaLoggedDate: item.evaLoggedDate,
           appointments: appts,
           updatedAt: new Date().toISOString(),
         };
@@ -1275,6 +1355,17 @@ async function startServer() {
 
   if (process.env.NODE_ENV !== 'production') {
     const disableHmr = process.env.DISABLE_HMR === 'true';
+    app.use((req: Request, res: Response, next) => {
+      if (
+        req.path === '/sw-push.js' ||
+        req.path === '/sw.js' ||
+        req.path === '/dev-sw.js'
+      ) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        res.setHeader('Service-Worker-Allowed', '/');
+      }
+      next();
+    });
     const vite = await import('vite');
     const viteServer = await vite.createServer({
       server: {

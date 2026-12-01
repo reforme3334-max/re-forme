@@ -7,11 +7,36 @@ export function initPWAServiceWorker(): void {
   if (swInitialized || typeof window === 'undefined') return;
   swInitialized = true;
 
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      const data = event?.data;
+      if (!data || typeof data !== 'object') return;
+
+      if (data.type === 'NOTIFICATION_CLICK' && typeof data.url === 'string') {
+        const hashIdx = data.url.indexOf('#');
+        if (hashIdx >= 0) {
+          const nextHash = data.url.slice(hashIdx);
+          if (window.location.hash !== nextHash) {
+            window.location.hash = nextHash;
+          }
+        }
+      } else if (data.type === 'PUSH_SUBSCRIPTION_CHANGED' && data.subscription) {
+        try {
+          localStorage.setItem('reforme_push_subscription', JSON.stringify(data.subscription));
+          window.dispatchEvent(
+            new CustomEvent('reforme_sw_subscription_changed', { detail: data.subscription })
+          );
+        } catch {}
+      }
+    });
+  }
+
   try {
     registerSW({
       immediate: true,
       onRegisteredSW(_swUrl, registration) {
         if (registration) {
+          registration.update().catch(() => {});
           setInterval(() => {
             registration.update().catch(() => {});
           }, 60 * 60 * 1000);

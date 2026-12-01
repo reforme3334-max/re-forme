@@ -41,6 +41,7 @@ import {
   syncPatientsBatchBackgroundReminders,
   BackgroundReminderSyncItem,
 } from '../lib/pwaServiceWorker';
+import { cachedFetch, shouldRunFocusRefetch, markRefreshedNow } from '../lib/queryCache';
 
 // Components
 const StatCard = ({ title, value, icon: Icon, description, colorClass = "text-indigo-600", bgClass = "bg-indigo-50", trend, trendType = "positive" }: any) => {
@@ -102,7 +103,11 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
   useEffect(() => {
     fetchData();
 
-    const handleFocus = () => fetchData();
+    const handleFocus = () => {
+      if (shouldRunFocusRefetch('dashboard:focus', 30_000)) {
+        fetchData();
+      }
+    };
     const handlePainEvent = () => fetchData();
     const handlePathologyEvent = () => fetchData();
     window.addEventListener('focus', handleFocus);
@@ -116,14 +121,19 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
   }, []);
 
   const fetchData = async () => {
+    markRefreshedNow('dashboard:focus');
     setLoading(true);
     try {
       const [patients, billings, rawAppointments, treatments, therapists] = await Promise.all([
         fetchAllRows('patients', 'id, nom, prenom, created_at, pathologie, telephone, email, nombre_seances, has_access, follow_up_status, last_follow_up_date, notes_antecedents'),
         fetchAllRows('billings', 'id, patient_id, appointment_id, montant, statut, date_facturation, appointments(id, date_heure, statut)', { column: 'date_facturation', ascending: false }),
         fetchAllRows('appointments', 'id, patient_id, therapist_id, date_heure, statut, notes_seance, created_at', { column: 'date_heure', ascending: false }),
-        fetchAllRows('treatments', '*'),
-        fetchAllRows('therapists', 'id, nom, prenom, specialite')
+        fetchAllRows('treatments', 'id, patient_id, motif, nombre_seances_prescrites, date_debut, medecin_prescripteur, statut, created_at', { column: 'created_at', ascending: false }),
+        cachedFetch(
+          'therapists:basic',
+          () => fetchAllRows('therapists', 'id, nom, prenom, specialite', { column: 'nom', ascending: true }),
+          { ttlMs: 120_000, tags: ['therapists'] }
+        )
       ]);
 
       const appointments = (rawAppointments || []).map((app: any) => {

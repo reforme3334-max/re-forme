@@ -45,6 +45,15 @@ import {
   syncPatientBackgroundReminders,
   getPushSubscriptionDiagnostics,
 } from '../lib/pwaServiceWorker';
+import { resolveOrBindCollaboratorSession, isPrimaryAdminEmail } from '../lib/teamUtils';
+import { isClubSyntheticEmail, isClubProfile } from '../lib/clubPortalUtils';
+import {
+  painLogInputSchema,
+  appointmentRequestSchema,
+  patientSelfProfileSchema,
+  passwordChangeSchema,
+  formatZodError,
+} from '../lib/validationSchemas';
 
 export function PatientPortal() {
   const [patient, setPatient] = useState<any>(null);
@@ -317,8 +326,21 @@ export function PatientPortal() {
 
         if (canonicalPhone) {
           try {
-            const lightPhones = await fetchAllRows('patients', 'id, telephone');
-            for (const row of lightPhones || []) {
+            let candidatePhones: any[] | null = null;
+            if (validTail) {
+              const { data: tailRows } = await supabase
+                .from('patients')
+                .select('id, telephone')
+                .ilike('telephone', `%${tail}`)
+                .limit(20);
+              if (tailRows && tailRows.length > 0) {
+                candidatePhones = tailRows;
+              }
+            }
+            if (!candidatePhones) {
+              candidatePhones = await fetchAllRows('patients', 'id, telephone');
+            }
+            for (const row of candidatePhones || []) {
               const rowNorm = normalizePatientPhone(row.telephone || '');
               if (!rowNorm) continue;
               if (rowNorm === canonicalPhone || (validTail && rowNorm.slice(-8) === tail)) {
@@ -360,36 +382,59 @@ export function PatientPortal() {
         patientDataList = res.data;
         fetchError = res.error;
       } else {
-        // Check if user is a patient with a standard email or staff previewing a patient's portal
+        // Check if user is a patient with a standard email or verified clinic staff previewing a patient's portal
         const res = await supabase.from('patients').select(safeCols).ilike('email', userEmail.trim());
-        if (!res.error && res.data && res.data.length > 0) {
+        if (!res.error && res.data && res.data.length > 0 && !isPrimaryAdminEmail(userEmail)) {
           patientDataList = res.data;
           setIsStaffPreview(false);
         } else {
-          setIsStaffPreview(true);
-          let previewId: string | null = null;
-          try {
-            previewId = localStorage.getItem('reforme_preview_patient_id');
-          } catch {}
+          const staffProf = await resolveOrBindCollaboratorSession(supabase, {
+            id: session.user.id,
+            email: userEmail,
+          });
+          const isAuthorizedClinicStaff =
+            !staffProf?.__blocked &&
+            !isClubSyntheticEmail(userEmail) &&
+            !isClubProfile(staffProf) &&
+            (isPrimaryAdminEmail(userEmail) ||
+              ['admin', 'therapeute', 'secretaire'].includes(staffProf?.role || ''));
 
-          if (previewId) {
-            const pRes = await supabase.from('patients').select(safeCols).eq('id', previewId);
-            if (!pRes.error && pRes.data && pRes.data.length > 0) {
-              patientDataList = pRes.data;
-            }
-          }
-
-          if (!patientDataList || patientDataList.length === 0) {
-            const withExRes = await supabase
-              .from('patients')
-              .select(safeCols)
-              .not('notes_antecedents', 'is', null)
-              .limit(1);
-            if (!withExRes.error && withExRes.data && withExRes.data.length > 0) {
-              patientDataList = withExRes.data;
+          if (!isAuthorizedClinicStaff) {
+            if (!res.error && res.data && res.data.length > 0) {
+              patientDataList = res.data;
+              setIsStaffPreview(false);
             } else {
-              const anyRes = await supabase.from('patients').select(safeCols).limit(1);
-              patientDataList = anyRes.data;
+              setIsStaffPreview(false);
+              setError('Accès non autorisé à ce portail patient.');
+              setLoading(false);
+              return;
+            }
+          } else {
+            setIsStaffPreview(true);
+            let previewId: string | null = null;
+            try {
+              previewId = localStorage.getItem('reforme_preview_patient_id');
+            } catch {}
+
+            if (previewId) {
+              const pRes = await supabase.from('patients').select(safeCols).eq('id', previewId);
+              if (!pRes.error && pRes.data && pRes.data.length > 0) {
+                patientDataList = pRes.data;
+              }
+            }
+
+            if (!patientDataList || patientDataList.length === 0) {
+              const withExRes = await supabase
+                .from('patients')
+                .select(safeCols)
+                .not('notes_antecedents', 'is', null)
+                .limit(1);
+              if (!withExRes.error && withExRes.data && withExRes.data.length > 0) {
+                patientDataList = withExRes.data;
+              } else {
+                const anyRes = await supabase.from('patients').select(safeCols).limit(1);
+                patientDataList = anyRes.data;
+              }
             }
           }
         }
@@ -472,11 +517,20 @@ export function PatientPortal() {
         atcd: parsedMut.cleanAtcd || ''
       });
       
-      const { data: appts } = await supabase
-        .from('appointments')
-        .select('*')
-        .in('patient_id', samePersonIds)
-        .order('date_heure', { ascending: true });
+      const [{ data: appts }, { data: bills }] = await Promise.all([
+        supabase
+          .from('appointments')
+          .select('id, patient_id, therapist_id, date_heure, duree, statut, notes_seance, created_at')
+          .in('patient_id', samePersonIds)
+          .order('date_heure', { ascending: true })
+          .range(0, 199),
+        supabase
+          .from('billings')
+          .select('id, patient_id, appointment_id, montant, type_paiement, statut, date_facturation')
+          .in('patient_id', samePersonIds)
+          .order('date_facturation', { ascending: false })
+          .range(0, 199),
+      ]);
 
       let loadedAppts: any[] = [];
       if (appts) {
@@ -491,11 +545,6 @@ export function PatientPortal() {
         });
         setAppointments(loadedAppts);
       }
-
-      const { data: bills } = await supabase
-        .from('billings')
-        .select('*')
-        .in('patient_id', samePersonIds);
 
       if (bills) setBillings(sanitizeBillings(bills, loadedAppts));
 
@@ -576,6 +625,14 @@ export function PatientPortal() {
   const handleSavePain = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!patient) return;
+    const parsedPain = painLogInputSchema.safeParse({
+      score: Number(painLevel),
+      note: painNote,
+    });
+    if (!parsedPain.success) {
+      setPainSuccessMsg(formatZodError(parsedPain.error));
+      return;
+    }
     setPainSaving(true);
     setPainSuccessMsg('');
     try {
@@ -585,8 +642,8 @@ export function PatientPortal() {
       
       const newEntry: PainLogItem = {
         id: Date.now().toString(),
-        score: painLevel,
-        note: painNote.trim(),
+        score: parsedPain.data.score,
+        note: parsedPain.data.note,
         date: `${todayStr}T${timeStr}:00.000Z`,
         author: 'patient'
       };
@@ -651,14 +708,15 @@ export function PatientPortal() {
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (newPassword !== confirmPassword) {
-      setPasswordMessage({ type: 'error', text: 'Les mots de passe ne correspondent pas.' });
+    const parsedPwd = passwordChangeSchema.safeParse({
+      password: newPassword,
+      confirmPassword,
+    });
+    if (!parsedPwd.success) {
+      setPasswordMessage({ type: 'error', text: formatZodError(parsedPwd.error) });
       return;
     }
-    if (newPassword.length < 6) {
-      setPasswordMessage({ type: 'error', text: 'Le mot de passe doit contenir au moins 6 caractères.' });
-      return;
-    }
+    const cleanNewPassword = parsedPwd.data.password;
 
     setPasswordLoading(true);
     setPasswordMessage({ type: '', text: '' });
@@ -681,7 +739,7 @@ export function PatientPortal() {
           supabaseUrl,
           supabaseAnonKey,
           { id: patient.id, telephone: patient.telephone },
-          newPassword
+          cleanNewPassword
         );
         setPatient({ ...patient, has_access: true });
         setPasswordMessage({
@@ -689,7 +747,7 @@ export function PatientPortal() {
           text: `Mot de passe du patient (${res.canonicalPhone}) mis à jour avec succès !`,
         });
       } else {
-        const { error } = await supabase.auth.updateUser({ password: newPassword });
+        const { error } = await supabase.auth.updateUser({ password: cleanNewPassword });
         if (error) throw error;
         setPasswordMessage({ type: 'success', text: 'Mot de passe mis à jour avec succès !' });
       }
@@ -706,8 +764,13 @@ export function PatientPortal() {
 
   const handleRequestAppointment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!apptDate || !apptTime) {
-      setApptMessage({ type: 'error', text: 'Veuillez sélectionner une date et une heure.' });
+    const parsedReq = appointmentRequestSchema.safeParse({
+      date: apptDate,
+      time: apptTime,
+      motif: apptMotif,
+    });
+    if (!parsedReq.success) {
+      setApptMessage({ type: 'error', text: formatZodError(parsedReq.error) });
       return;
     }
     setApptLoading(true);
@@ -715,10 +778,10 @@ export function PatientPortal() {
       // Create a pending appointment request with statut: 'En attente'
       const { error } = await supabase.from('appointments').insert({
         patient_id: patient.id,
-        date_heure: toClinicIsoString(apptDate, apptTime),
+        date_heure: toClinicIsoString(parsedReq.data.date, parsedReq.data.time),
         statut: 'En attente',
         duree: 30, // Default duration
-        notes_seance: `[DEMANDE_RDV] Motif: ${apptMotif || 'Séance de kinésithérapie'}`
+        notes_seance: `[DEMANDE_RDV] Motif: ${parsedReq.data.motif || 'Séance de kinésithérapie'}`
       });
       if (error) throw error;
 
@@ -726,7 +789,7 @@ export function PatientPortal() {
       void notifyStaffViaPush({
         alertType: 'rdv_request',
         title: 'Nouvelle demande de RDV',
-        body: `${patient.prenom} ${patient.nom} souhaite un rendez-vous le ${apptDate} à ${apptTime}${apptMotif ? ` (${apptMotif})` : ''}.`,
+        body: `${patient.prenom} ${patient.nom} souhaite un rendez-vous le ${parsedReq.data.date} à ${parsedReq.data.time}${parsedReq.data.motif ? ` (${parsedReq.data.motif})` : ''}.`,
         url: '/#agenda',
       });
 
@@ -748,15 +811,24 @@ export function PatientPortal() {
 
   const handleRequestReschedule = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newRescheduleDate || !newRescheduleTime || !selectedApptToReschedule) {
-      setRescheduleMessage({ type: 'error', text: 'Veuillez choisir la nouvelle date et heure souhaitées.' });
+    if (!selectedApptToReschedule) {
+      setRescheduleMessage({ type: 'error', text: 'Séance introuvable.' });
+      return;
+    }
+    const parsedResched = appointmentRequestSchema.safeParse({
+      date: newRescheduleDate,
+      time: newRescheduleTime,
+      motif: rescheduleMotif,
+    });
+    if (!parsedResched.success) {
+      setRescheduleMessage({ type: 'error', text: formatZodError(parsedResched.error) });
       return;
     }
     setRescheduleLoading(true);
     try {
       const origDateStr = selectedApptToReschedule.date_heure;
       const notesFormatted = buildAppointmentNoteWithMetadata({
-        text: `[DEMANDE_REPORT] Date souhaitée: ${newRescheduleDate} à ${newRescheduleTime} | Motif: ${rescheduleMotif || 'Empêchement'} || Initial: ${origDateStr}`,
+        text: `[DEMANDE_REPORT] Date souhaitée: ${parsedResched.data.date} à ${parsedResched.data.time} | Motif: ${parsedResched.data.motif || 'Empêchement'} || Initial: ${origDateStr}`,
         therapistId: selectedApptToReschedule.therapist_id || null,
         pathologyId: selectedApptToReschedule.pathology_id || null,
       });
@@ -832,17 +904,22 @@ export function PatientPortal() {
   };
 const handleUpdateProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    const parsedProf = patientSelfProfileSchema.safeParse(profileForm);
+    if (!parsedProf.success) {
+      setProfileMessage({ type: 'error', text: formatZodError(parsedProf.error) });
+      return;
+    }
     setProfileLoading(true);
     try {
       const existingMut = parsePatientMutuelle(patient);
-      const cleanProfileAtcd = (profileForm.atcd || '').trim();
+      const cleanProfileAtcd = (parsedProf.data.atcd || '').trim();
       const preservedAtcd = existingMut.hasExplicitTag
         ? serializeAtcdWithMutuelle(cleanProfileAtcd, existingMut.isMutualiste, existingMut.organisme, existingMut.club)
         : existingMut.hasClubTag && existingMut.club
           ? [cleanProfileAtcd, `[[CLUB:${existingMut.club}]]`].filter(Boolean).join(' ')
           : cleanProfileAtcd;
       const payloadToSave = {
-        ...profileForm,
+        ...parsedProf.data,
         atcd: preservedAtcd,
       };
       const { error } = await supabase.from('patients').update(payloadToSave).eq('id', patient.id);
@@ -862,7 +939,7 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
       fetchDocumentTemplates(supabase).catch(() => getCachedDocumentTemplates()),
       fetchCustomInvoiceRefs(supabase).catch(() => getCachedCustomInvoiceRefs()),
     ]);
-    exportPatientReceiptPDF(tpl, {
+    await exportPatientReceiptPDF(tpl, {
       patient,
       billing,
       appointment: appt,
@@ -1052,6 +1129,7 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
               <img
                 src="/pwa-192x192.png"
                 alt="ReForme"
+                decoding="async"
                 className="h-full w-full object-contain"
               />
             </div>
@@ -2228,7 +2306,7 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
                   >
                     <div className="h-12 w-12 bg-slate-50 rounded-xl flex items-center justify-center shrink-0 border border-slate-200/80 overflow-hidden">
                       {doc.type.startsWith('image/') ? (
-                        <img src={doc.dataUrl} alt={doc.name} className="h-full w-full object-cover" />
+                        <img src={doc.dataUrl} alt={doc.name} loading="lazy" decoding="async" className="h-full w-full object-cover" />
                       ) : (
                         <FileText className="h-5 w-5 text-slate-400" />
                       )}

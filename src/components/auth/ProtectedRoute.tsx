@@ -13,6 +13,12 @@ import {
   isClubProfile,
   isRevokedClubProfile,
 } from '../../lib/clubPortalUtils';
+import {
+  cachedFetch,
+  clearQueryCache,
+  revalidateCacheTag,
+  shouldRunFocusRefetch,
+} from '../../lib/queryCache';
 
 interface ProtectedRouteProps {
   children: React.ReactNode;
@@ -38,7 +44,14 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
     checkAuth(false, mounted);
 
     const handleWindowFocus = () => {
-      if (mounted) checkAuth(true, mounted);
+      if (mounted && shouldRunFocusRefetch('auth_guard:focus', 30_000)) {
+        checkAuth(true, mounted);
+      }
+    };
+
+    const handleTeamUpdated = () => {
+      revalidateCacheTag('auth_guard');
+      if (mounted) checkAuth(true, mounted, true);
     };
 
     const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
@@ -47,26 +60,31 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
         return;
       }
       if (event === 'SIGNED_OUT') {
+        clearQueryCache();
         updateAuthorized(false);
         window.location.hash = 'login';
       } else if (event === 'SIGNED_IN' && session) {
+        revalidateCacheTag('auth_guard');
         // Defer out of GoTrue's synchronous subscriber notification loop
         setTimeout(() => {
-          if (mounted) checkAuth(true, mounted);
+          if (mounted) checkAuth(true, mounted, true);
         }, 0);
       }
     });
 
     window.addEventListener('focus', handleWindowFocus);
+    window.addEventListener('reforme-team-updated', handleTeamUpdated);
 
     return () => {
       mounted = false;
       authListener.subscription.unsubscribe();
       window.removeEventListener('focus', handleWindowFocus);
+      window.removeEventListener('reforme-team-updated', handleTeamUpdated);
     };
   }, [rolesKey, permsKey]);
 
   const kickOutSession = async (reason?: string) => {
+    clearQueryCache();
     updateAuthorized(false);
     if (reason) {
       try {
@@ -78,13 +96,13 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
     window.location.hash = 'login';
   };
 
-  const checkAuth = async (silent = false, isMounted = true) => {
+  const checkAuth = async (silent = false, isMounted = true, forceRefresh = false) => {
     if (window.location.hash.includes('type=recovery')) {
       if (!silent && isMounted) setLoading(false);
       return;
     }
 
-    if (!silent && isMounted) {
+    if (!silent && !authorizedRef.current && isMounted) {
       setLoading(true);
     }
 
@@ -110,14 +128,18 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
       const isPatientEmail = isPatientSyntheticEmail(sessionEmail);
       const isClubEmail = isClubSyntheticEmail(sessionEmail);
 
-      // 1. Immediate blocklist enforcement (never blocking primary admin accounts)
+      // 1. Immediate blocklist enforcement (cached 45s per email, never blocking primary admin accounts)
       if (
         sessionEmail &&
         !isPatientEmail &&
         !isClubEmail &&
         !isPrimaryAdminEmail(sessionEmail)
       ) {
-        const blocked = await isEmailBlocked(supabase, sessionEmail);
+        const blocked = await cachedFetch(
+          `auth_guard:blocked:${sessionEmail}`,
+          () => isEmailBlocked(supabase, sessionEmail),
+          { ttlMs: 45_000, tags: ['auth_guard', 'team_profiles'], forceRefresh }
+        );
         if (blocked) {
           await kickOutSession("Accès bloqué : votre compte a été désactivé par l'administrateur du cabinet.");
           return;
@@ -128,10 +150,15 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
       const checkPerms = allowedPermissions && allowedPermissions.length > 0;
 
       if (checkRoles || checkPerms) {
-        const profile = await resolveOrBindCollaboratorSession(supabase, {
-          id: session.user.id,
-          email: sessionEmail,
-        });
+        const profile = await cachedFetch(
+          `auth_guard:profile:${session.user.id}:${sessionEmail}`,
+          () =>
+            resolveOrBindCollaboratorSession(supabase, {
+              id: session.user.id,
+              email: sessionEmail,
+            }),
+          { ttlMs: 45_000, tags: ['auth_guard', 'team_profiles'], forceRefresh }
+        );
 
         if (profile?.__blocked) {
           await kickOutSession("Accès bloqué : votre compte a été désactivé par l'administrateur du cabinet.");
@@ -259,6 +286,12 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
       }
     } catch (error) {
       console.warn('Avertissement lors de la vérification des droits:', error);
+      if (isMounted) {
+        updateAuthorized(false);
+        if (!silent) {
+          window.location.hash = 'login';
+        }
+      }
     } finally {
       if (!silent && isMounted) {
         setLoading(false);

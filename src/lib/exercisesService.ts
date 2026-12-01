@@ -1,4 +1,5 @@
 import { supabase } from './supabaseClient';
+import { isSafeExerciseVideoUrl } from './validationSchemas';
 
 export interface ExerciseItem {
   id: string;
@@ -31,8 +32,11 @@ export function parseYouTubeUrl(url: string): {
   if (!url) return { embedUrl: '', watchUrl: '' };
   const trimmed = url.trim();
 
-  // Check if it's a local video data URL
-  if (trimmed.startsWith('data:video')) {
+  // Check if it's a valid local video data URL
+  if (trimmed.startsWith('data:')) {
+    if (!isSafeExerciseVideoUrl(trimmed)) {
+      return { embedUrl: '', watchUrl: '' };
+    }
     return { embedUrl: trimmed, watchUrl: trimmed };
   }
 
@@ -85,6 +89,10 @@ export function parseYouTubeUrl(url: string): {
       watchUrl: `https://www.youtube.com/watch?v=${videoId}`,
       thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
     };
+  }
+
+  if (!isSafeExerciseVideoUrl(trimmed)) {
+    return { embedUrl: '', watchUrl: '' };
   }
 
   return {
@@ -145,11 +153,11 @@ export function parseExercisesFromPatient(rawNotesAntecedents: any, patientId?: 
     }
   }
 
-  // Deduplicate by id or url
+  // Deduplicate by id or url and enforce safe URL protocols
   const seen = new Set<string>();
   const uniqueList: ExerciseItem[] = [];
   for (const item of list) {
-    if (!item || !item.url) continue;
+    if (!item || !item.url || !isSafeExerciseVideoUrl(item.url)) continue;
     const key = item.id || item.url;
     if (!seen.has(key)) {
       seen.add(key);
@@ -164,7 +172,7 @@ export function parseExercisesFromPatient(rawNotesAntecedents: any, patientId?: 
       return {
         ...item,
         url: parsed.embedUrl || item.url,
-        originalUrl: item.originalUrl || parsed.watchUrl || item.url,
+        originalUrl: (item.originalUrl && isSafeExerciseVideoUrl(item.originalUrl) ? item.originalUrl : '') || parsed.watchUrl || item.url,
         thumbnailUrl: item.thumbnailUrl || parsed.thumbnailUrl
       };
     }

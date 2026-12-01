@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { supabase } from '@/lib/supabaseClient';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { patientBasicSchema, formatZodError } from '@/lib/validationSchemas';
 
 interface NewPatientFormProps {
   onSuccess: () => void;
@@ -17,14 +18,29 @@ export function NewPatientForm({ onSuccess, onCancel }: NewPatientFormProps) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
     setError(null);
+
+    const parsed = patientBasicSchema.safeParse({
+      nom,
+      prenom,
+      telephone: tel,
+    });
+    if (!parsed.success) {
+      setError(formatZodError(parsed.error));
+      return;
+    }
+
+    setLoading(true);
 
     // Insertion dans la table 'patients' via Supabase
     const { error: supabaseError } = await supabase
       .from('patients')
       .insert([
-        { nom, prenom, telephone: tel }
+        {
+          nom: parsed.data.nom,
+          prenom: parsed.data.prenom,
+          telephone: parsed.data.telephone || null,
+        },
       ]);
 
     setLoading(false);

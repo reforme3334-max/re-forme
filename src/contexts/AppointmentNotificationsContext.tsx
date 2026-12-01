@@ -58,12 +58,29 @@ export function AppointmentNotificationsProvider({ children }: { children: React
     }
 
     try {
-      // Fetch appointments that are either in 'En attente' OR contain 'DEMANDE' in notes_seance
-      const { data: apptData, error: apptError } = await supabase
+      // Fetch appointments with embedded patient details in a single relational join query
+      let apptData: any[] | null = null;
+      let apptError: any = null;
+
+      const joinedRes = await supabase
         .from('appointments')
-        .select('*')
+        .select('id, patient_id, date_heure, statut, notes_seance, created_at, patients(id, nom, prenom, telephone, email)')
         .or('statut.eq.En attente,notes_seance.ilike.%DEMANDE%,notes_seance.ilike.%REPORT%')
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false })
+        .range(0, 99);
+
+      if (joinedRes.error) {
+        const plainRes = await supabase
+          .from('appointments')
+          .select('id, patient_id, date_heure, statut, notes_seance, created_at')
+          .or('statut.eq.En attente,notes_seance.ilike.%DEMANDE%,notes_seance.ilike.%REPORT%')
+          .order('created_at', { ascending: false })
+          .range(0, 99);
+        apptData = plainRes.data;
+        apptError = plainRes.error;
+      } else {
+        apptData = joinedRes.data;
+      }
 
       if (apptError) {
         console.warn('Avertissement chargement demandes:', apptError.message);
@@ -92,18 +109,30 @@ export function AppointmentNotificationsProvider({ children }: { children: React
         return;
       }
 
-      // Fetch patient details for pending appointments
-      const patientIds = [...new Set(pendingAppointments.map(a => a.patient_id))];
-      const { data: patientsData } = await supabase
-        .from('patients')
-        .select('id, nom, prenom, telephone, email')
-        .in('id', patientIds);
-
-      const patientMap = new Map(patientsData ? patientsData.map(p => [p.id, p]) : []);
+      // Fallback patient lookup only for rows where embedded relation was absent
+      const missingPatientIds = [
+        ...new Set(
+          pendingAppointments
+            .filter((a) => !a.patients)
+            .map((a) => a.patient_id)
+            .filter(Boolean)
+        ),
+      ];
+      const patientMap = new Map<string, any>();
+      if (missingPatientIds.length > 0) {
+        const { data: patientsData } = await supabase
+          .from('patients')
+          .select('id, nom, prenom, telephone, email')
+          .in('id', missingPatientIds);
+        for (const p of patientsData || []) {
+          patientMap.set(p.id, p);
+        }
+      }
 
       // Map into structured requests
       const parsedRequests: AppointmentRequest[] = pendingAppointments.map(app => {
-        const patient = patientMap.get(app.patient_id);
+        const embeddedPatient = Array.isArray(app.patients) ? app.patients[0] : app.patients;
+        const patient = embeddedPatient || patientMap.get(app.patient_id);
         const notes = app.notes_seance || '';
         const isChange = notes.includes('[DEMANDE_REPORT]') || notes.toUpperCase().includes('REPORT');
 

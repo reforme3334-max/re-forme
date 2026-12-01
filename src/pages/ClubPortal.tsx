@@ -28,7 +28,6 @@ import {
   FolderOpen,
   X,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
 import { supabase, clearStoredAuthSession } from '../lib/supabaseClient';
 import { Card, CardContent } from '../components/ui/card';
 import { Button } from '../components/ui/button';
@@ -63,7 +62,17 @@ import {
   parseClubProfileMeta,
 } from '../lib/clubPortalUtils';
 import { openPatientDossier } from '../lib/patientNavigation';
-import { resolveOrBindCollaboratorSession, canManageSessionCounts } from '../lib/teamUtils';
+import {
+  resolveOrBindCollaboratorSession,
+  canManageSessionCounts,
+  isPrimaryAdminEmail,
+  isEmailBlocked,
+} from '../lib/teamUtils';
+import {
+  sanitizeSpreadsheetRow,
+  passwordChangeSchema,
+  formatZodError,
+} from '../lib/validationSchemas';
 import { DualMotifSelector } from '../components/motifs/DualMotifSelector';
 import {
   parseAppointmentNoteMetadata,
@@ -455,6 +464,33 @@ export function ClubPortal() {
       }
 
       const isClubAccount = isClubSyntheticEmail(sessionEmail) || isClubProfile(ownProfile);
+      let verifiedStaffProfile: any = null;
+
+      if (!isClubAccount) {
+        if (sessionEmail && !isPrimaryAdminEmail(sessionEmail)) {
+          const blocked = await isEmailBlocked(supabase, sessionEmail);
+          if (blocked) {
+            await handleSignOut(
+              "Accès bloqué : votre compte a été désactivé par l'administrateur du cabinet."
+            );
+            return;
+          }
+        }
+        verifiedStaffProfile = await resolveOrBindCollaboratorSession(supabase, {
+          id: session.user.id,
+          email: sessionEmail,
+        });
+        const staffRole = verifiedStaffProfile?.role || ownProfile?.role || '';
+        const isAllowedStaff =
+          !verifiedStaffProfile?.__blocked &&
+          !isClubProfile(verifiedStaffProfile) &&
+          (isPrimaryAdminEmail(sessionEmail) ||
+            ['admin', 'therapeute', 'secretaire'].includes(staffRole));
+        if (!isAllowedStaff) {
+          await handleSignOut("Accès non autorisé à l'espace administration club.");
+          return;
+        }
+      }
 
       const safePatientCols =
         'id, nom, prenom, telephone, email, date_naissance, cin, adresse, pathologie, nombre_seances, atcd, forfait_seances, has_access, last_follow_up_date, follow_up_status, notes_antecedents, created_at';
@@ -551,10 +587,12 @@ export function ClubPortal() {
         }
       } else {
         setIsStaffPreview(true);
-        const resolvedStaffProf = await resolveOrBindCollaboratorSession(supabase, {
-          id: session.user.id,
-          email: sessionEmail,
-        });
+        const resolvedStaffProf =
+          verifiedStaffProfile ||
+          (await resolveOrBindCollaboratorSession(supabase, {
+            id: session.user.id,
+            email: sessionEmail,
+          }));
         setCanEditSessionCount(
           canManageSessionCounts(resolvedStaffProf?.role || ownProfile?.role, sessionEmail)
         );
@@ -980,8 +1018,9 @@ export function ClubPortal() {
   }, [filteredBillingsList]);
 
   // Export Comprehensive Club Excel Statement (2 worksheets: Medical/Sessions + Detailed Accounting)
-  const handleExportClubExcel = () => {
+  const handleExportClubExcel = async () => {
     if (!activeClub) return;
+    const XLSX = await import('xlsx');
 
     const summaryRows: any[] = playerSummaries.map((p) => ({
       'Club Conventionné': activeClub.name,
@@ -1041,11 +1080,11 @@ export function ClubPortal() {
     });
 
     const wb = XLSX.utils.book_new();
-    const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
+    const wsSummary = XLSX.utils.json_to_sheet(summaryRows.map((row) => sanitizeSpreadsheetRow(row)));
     XLSX.utils.book_append_sheet(wb, wsSummary, 'Synthese_Joueurs');
 
     if (billingRows.length > 0) {
-      const wsBills = XLSX.utils.json_to_sheet(billingRows);
+      const wsBills = XLSX.utils.json_to_sheet(billingRows.map((row) => sanitizeSpreadsheetRow(row)));
       XLSX.utils.book_append_sheet(wb, wsBills, 'Detail_Reglements');
     }
 
@@ -1057,21 +1096,18 @@ export function ClubPortal() {
   const handleUpdatePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setPasswordNotice(null);
-    const trimmed = newPassword.trim();
-    if (trimmed.length < 6) {
+    const parsedPwd = passwordChangeSchema.safeParse({
+      password: newPassword,
+      confirmPassword,
+    });
+    if (!parsedPwd.success) {
       setPasswordNotice({
         type: 'error',
-        text: 'Le nouveau mot de passe doit contenir au moins 6 caractères.',
+        text: formatZodError(parsedPwd.error),
       });
       return;
     }
-    if (trimmed !== confirmPassword.trim()) {
-      setPasswordNotice({
-        type: 'error',
-        text: 'Les deux mots de passe ne correspondent pas.',
-      });
-      return;
-    }
+    const trimmed = parsedPwd.data.password;
 
     setPasswordSaving(true);
     try {
@@ -1112,7 +1148,12 @@ export function ClubPortal() {
     e.preventDefault();
     if (!isStaffPreview || !canEditSessionCount || !playerForSessionsEdit) return;
 
-    const parsed = Math.max(0, parseInt(sessionsEditValue, 10) || 0);
+    const parsedNum = Number(sessionsEditValue);
+    if (!Number.isInteger(parsedNum) || parsedNum < 0 || parsedNum > 500) {
+      setSessionsEditError('Le nombre de séances doit être un entier entre 0 et 500.');
+      return;
+    }
+    const parsed = parsedNum;
     setSessionsEditSaving(true);
     setSessionsEditError('');
 
@@ -1194,6 +1235,10 @@ export function ClubPortal() {
     if (!isStaffPreview || !apptForMotifEdit) return;
 
     const trimmed = motifEditValue.trim() || 'Séance de Suivi';
+    if (trimmed.length > 250) {
+      setMotifEditError('Le motif est trop long (250 caractères maximum).');
+      return;
+    }
     setMotifEditSaving(true);
     setMotifEditError('');
 

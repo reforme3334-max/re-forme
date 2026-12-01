@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { supabase, supabaseUrl, supabaseAnonKey } from '@/lib/supabaseClient';
 import { fetchAllRows } from '@/lib/financeUtils';
+import { cachedFetch, shouldRunFocusRefetch, markRefreshedNow } from '@/lib/queryCache';
 import { getMoroccoNow, getMoroccoTodayStr, parseClinicDate } from '@/lib/timeUtils';
 import { normalizePatientPhone, provisionOrResetPatientAccess } from '@/lib/patientAuthUtils';
 import {
@@ -57,6 +58,12 @@ import {
   resolvePatientPathologies,
   savePathologiesToPatientNotes,
 } from '@/lib/pathologyUtils';
+import {
+  patientBasicSchema,
+  partnerClubSchema,
+  passwordChangeSchema,
+  formatZodError,
+} from '@/lib/validationSchemas';
 import Papa from 'papaparse';
 
 interface Patient {
@@ -207,11 +214,17 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
       return;
     }
 
+    const parsedPwd = passwordChangeSchema.safeParse({ password: quickAccessPassword });
+    if (!parsedPwd.success) {
+      setQuickAccessMessage({ type: 'error', text: formatZodError(parsedPwd.error) });
+      return;
+    }
+
     setQuickAccessLoading(true);
     setQuickAccessMessage({ type: '', text: '' });
 
     try {
-      const savedPlainPassword = quickAccessPassword.trim();
+      const savedPlainPassword = parsedPwd.data.password;
       const result = await provisionOrResetPatientAccess(
         supabase,
         supabaseUrl,
@@ -253,6 +266,9 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
     }
   };
 
+  const PATIENTS_PAGE_SIZE = 50;
+  const [patientsPage, setPatientsPage] = useState(1);
+
   useEffect(() => {
     fetchPatients();
     supabase.auth.getSession().then(async ({ data: { session } }) => {
@@ -265,7 +281,11 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
       }
     });
 
-    const handleFocus = () => fetchPatients();
+    const handleFocus = () => {
+      if (shouldRunFocusRefetch('patients:focus', 30_000)) {
+        fetchPatients();
+      }
+    };
     const handlePainEvent = () => fetchPatients();
     const handlePathologyEvent = () => fetchPatients();
     window.addEventListener('focus', handleFocus);
@@ -296,6 +316,7 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
   }, []);
 
   const fetchPatients = async () => {
+    markRefreshedNow('patients:focus');
     setFetching(true);
     setError(null);
 
@@ -303,24 +324,14 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
       const patientColumns =
         'id, nom, prenom, telephone, email, date_naissance, cin, adresse, pathologie, nombre_seances, atcd, forfait_seances, has_access, last_follow_up_date, follow_up_status, notes_antecedents, created_at';
 
-      let { data: pData, error: fetchError } = await supabase
-        .from('patients')
-        .select(patientColumns)
-        .order('created_at', { ascending: false });
+      const loadedPatients = (await fetchAllRows('patients', patientColumns, {
+        column: 'created_at',
+        ascending: false,
+      })) as Patient[];
 
-      if (fetchError) {
-        const fallback = await supabase.from('patients').select(patientColumns);
-        if (fallback.error) throw fallback.error;
-        pData = (fallback.data || []).sort(
-          (a: any, b: any) =>
-            new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
-        );
-      }
-
-      const loadedPatients = (pData as Patient[]) || [];
       setPatients(loadedPatients);
 
-      const [appData, treatData, billData, clubsList, therRes, motifsRes] = await Promise.all([
+      const [appData, treatData, billData, clubsList, therList, motifsList] = await Promise.all([
         fetchAllRows('appointments', 'id, patient_id, statut, date_heure, notes_seance, created_at', {
           column: 'date_heure',
           ascending: false,
@@ -331,17 +342,31 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
         ),
         fetchAllRows('billings', 'patient_id, type_paiement'),
         fetchPartnerClubs(supabase, loadedPatients),
-        supabase.from('therapists').select('id, nom, prenom').order('nom'),
-        supabase.from('seance_motifs').select('nom'),
+        cachedFetch(
+          'therapists:id_nom_prenom',
+          async () => {
+            const { data } = await supabase.from('therapists').select('id, nom, prenom').order('nom');
+            return data || [];
+          },
+          { ttlMs: 120_000, tags: ['therapists'] }
+        ),
+        cachedFetch(
+          'seance_motifs:all',
+          async () => {
+            const { data } = await supabase.from('seance_motifs').select('nom');
+            return data || [];
+          },
+          { ttlMs: 120_000, tags: ['motifs'] }
+        ),
       ]);
 
       setAppointments(appData || []);
       setTreatments(treatData || []);
       setPartnerClubs(clubsList);
-      if (therRes.data) setTherapists(therRes.data);
-      if (motifsRes.data) {
+      if (therList) setTherapists(therList);
+      if (motifsList) {
         setAvailableMotifs(
-          Array.from(new Set([...STANDARD_MOTIFS, ...motifsRes.data.map((m: any) => m.nom)]))
+          Array.from(new Set([...STANDARD_MOTIFS, ...motifsList.map((m: any) => m.nom)]))
         );
       }
 
@@ -365,20 +390,26 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
   // Partner Clubs Management Handlers
   const handleAddPartnerClub = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanName = newClubForm.name.trim();
-    if (!cleanName) {
-      setClubModalMessage({ type: 'error', text: 'Veuillez saisir le nom du club sportif.' });
+    const parsedClub = partnerClubSchema.safeParse({
+      name: newClubForm.name,
+      sport: newClubForm.sport,
+      tarifConvention: newClubForm.tarifConvention ? Number(newClubForm.tarifConvention) : null,
+      note: newClubForm.note,
+    });
+    if (!parsedClub.success) {
+      setClubModalMessage({ type: 'error', text: formatZodError(parsedClub.error) });
       return;
     }
+    const cleanName = parsedClub.data.name;
 
     setClubSaving(true);
     setClubModalMessage({ type: '', text: '' });
     try {
       await upsertPartnerClub(supabase, {
         name: cleanName,
-        sport: newClubForm.sport,
-        tarifConvention: newClubForm.tarifConvention ? Number(newClubForm.tarifConvention) : null,
-        note: newClubForm.note.trim(),
+        sport: parsedClub.data.sport,
+        tarifConvention: parsedClub.data.tarifConvention ?? null,
+        note: parsedClub.data.note,
       });
       const refreshed = await fetchPartnerClubs(supabase, patients);
       setPartnerClubs(refreshed);
@@ -523,34 +554,38 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
       skipEmptyLines: true,
       complete: async (results) => {
         try {
+          if (results.data.length > 500) {
+            throw new Error('Import limité à 500 patients par fichier CSV pour des raisons de sécurité.');
+          }
+
           const validPatients = results.data
             .map((row: any) => {
               const findVal = (keys: string[]) => {
                 const key = Object.keys(row).find((k) => keys.includes(k.toLowerCase().trim()));
-                return key ? row[key] : null;
+                return key ? String(row[key] ?? '').trim() : null;
               };
 
               const nomVal = findVal(['nom', 'last name', 'lastname', 'nom_patient']) || 'Inconnu';
               const prenomVal =
                 findVal(['prenom', 'prénom', 'first name', 'firstname', 'prenom_patient']) || 'Inconnu';
-              const telVal = findVal(['tel', 'téléphone', 'telephone', 'phone', 'contact']) || null;
-              const emailVal = findVal(['email', 'e-mail', 'mail', 'courriel']) || null;
-              const pathologieVal = findVal(['pathologie', 'pathology', 'motif', 'diagnostic']) || null;
+              const telVal = findVal(['tel', 'téléphone', 'telephone', 'phone', 'contact']) || '';
+              const emailVal = findVal(['email', 'e-mail', 'mail', 'courriel']) || '';
+              const pathologieVal = findVal(['pathologie', 'pathology', 'motif', 'diagnostic']) || '';
               const dateNaiss =
-                findVal(['date de naissance', 'date_naissance', 'dob', 'birthdate', 'birth date']) || null;
-              const adresseVal = findVal(['adresse', 'address']) || null;
+                findVal(['date de naissance', 'date_naissance', 'dob', 'birthdate', 'birth date']) || '';
+              const adresseVal = findVal(['adresse', 'address']) || '';
               const mutuelleVal =
                 findVal(['mutuelle', 'mutualiste', 'assurance', 'organisme', 'couverture']) || '';
               const clubVal =
                 findVal(['club', 'club sportif', 'equipe', 'équipe', 'convention']) || '';
               const atcdRaw = findVal(['atcd', 'antécédents', 'antecedents']) || '';
 
-              let formattedDate = null;
+              let formattedDate = '';
               if (dateNaiss) {
                 const parts = dateNaiss.split('/');
-                if (parts.length === 3) {
+                if (parts.length === 3 && /^\d{4}$/.test(parts[2])) {
                   formattedDate = `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
-                } else {
+                } else if (/^\d{4}-\d{2}-\d{2}$/.test(dateNaiss)) {
                   formattedDate = dateNaiss;
                 }
               }
@@ -561,27 +596,42 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
                 !['non', 'no', 'aucune', 'sans', 'sans mutuelle', '0', 'false'].includes(mutLow);
               const orgInCsv =
                 hasMutuelleInCsv && !['oui', 'yes', '1', 'true', 'mutualiste'].includes(mutLow)
-                  ? String(mutuelleVal).trim()
+                  ? String(mutuelleVal).trim().slice(0, 80)
                   : '';
-              const cleanClubCsv = String(clubVal || '').trim();
+              const cleanClubCsv = String(clubVal || '').trim().replace(/[[\]|]/g, '').slice(0, 100);
 
               const finalAtcd =
                 mutLow || cleanClubCsv
-                  ? serializeAtcdWithMutuelle(atcdRaw, hasMutuelleInCsv, orgInCsv, cleanClubCsv)
-                  : atcdRaw || null;
+                  ? serializeAtcdWithMutuelle(atcdRaw.slice(0, 1500), hasMutuelleInCsv, orgInCsv, cleanClubCsv)
+                  : atcdRaw.slice(0, 1500) || '';
+
+              const parsedRow = patientBasicSchema.safeParse({
+                nom: nomVal.slice(0, 100),
+                prenom: prenomVal.slice(0, 100),
+                telephone: /^[+\d\s().-]{6,30}$/.test(telVal) ? telVal : '',
+                email: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailVal) ? emailVal : '',
+                date_naissance: formattedDate,
+                adresse: adresseVal.slice(0, 300),
+                pathologie: pathologieVal.slice(0, 255),
+                atcd: finalAtcd,
+              });
+              if (!parsedRow.success) return null;
 
               return {
-                nom: nomVal,
-                prenom: prenomVal,
-                telephone: telVal,
-                email: emailVal,
-                pathologie: pathologieVal,
-                date_naissance: formattedDate,
-                adresse: adresseVal,
-                atcd: finalAtcd,
+                nom: parsedRow.data.nom,
+                prenom: parsedRow.data.prenom,
+                telephone: parsedRow.data.telephone || null,
+                email: parsedRow.data.email || null,
+                pathologie: parsedRow.data.pathologie || null,
+                date_naissance: parsedRow.data.date_naissance || null,
+                adresse: parsedRow.data.adresse || null,
+                atcd: parsedRow.data.atcd || null,
               };
             })
-            .filter((p) => p.nom !== 'Inconnu' || p.prenom !== 'Inconnu');
+            .filter(
+              (p): p is NonNullable<typeof p> =>
+                Boolean(p) && (p!.nom !== 'Inconnu' || p!.prenom !== 'Inconnu')
+            );
 
           if (validPatients.length === 0) {
             throw new Error(
@@ -613,14 +663,39 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
     setError(null);
     setSuccess(null);
 
-    try {
-      const chosenClub =
-        selectedFormClub === '__new__' ? customFormClub.trim() : selectedFormClub.trim();
+    const parsedPatient = patientBasicSchema.safeParse({
+      nom,
+      prenom,
+      telephone: tel,
+      email,
+      date_naissance: dateNaissance,
+      cin,
+      adresse,
+      pathologie,
+      atcd,
+      nombre_seances: canEditSessionCount && nombreSeances ? parseInt(nombreSeances, 10) : null,
+    });
+    if (!parsedPatient.success) {
+      setError(formatZodError(parsedPatient.error));
+      return;
+    }
 
+    const chosenClub =
+      selectedFormClub === '__new__' ? customFormClub.trim() : selectedFormClub.trim();
+    if (selectedFormClub === '__new__' && chosenClub) {
+      const parsedNewClub = partnerClubSchema.shape.name.safeParse(chosenClub);
+      if (!parsedNewClub.success) {
+        setError(formatZodError(parsedNewClub.error));
+        return;
+      }
+    }
+
+    setLoading(true);
+
+    try {
       if (selectedFormClub === '__new__' && chosenClub) {
         await upsertPartnerClub(supabase, {
           name: chosenClub,
@@ -631,7 +706,7 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
       }
 
       const serializedAtcd = serializeAtcdWithMutuelle(
-        atcd,
+        parsedPatient.data.atcd || '',
         isMutualiste,
         isMutualiste ? organismeMutuelle : '',
         chosenClub
@@ -639,15 +714,15 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
 
       const { error: insertError } = await supabase.from('patients').insert([
         {
-          nom,
-          prenom,
-          telephone: tel,
-          email,
-          date_naissance: dateNaissance || null,
-          cin,
-          adresse,
-          pathologie,
-          nombre_seances: canEditSessionCount && nombreSeances ? parseInt(nombreSeances, 10) : null,
+          nom: parsedPatient.data.nom,
+          prenom: parsedPatient.data.prenom,
+          telephone: parsedPatient.data.telephone || '',
+          email: parsedPatient.data.email || '',
+          date_naissance: parsedPatient.data.date_naissance || null,
+          cin: parsedPatient.data.cin || '',
+          adresse: parsedPatient.data.adresse || '',
+          pathologie: parsedPatient.data.pathologie || '',
+          nombre_seances: parsedPatient.data.nombre_seances ?? null,
           atcd: serializedAtcd,
         },
       ]);
@@ -1631,7 +1706,14 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
                     </td>
                   </tr>
                 ) : (
-                  filteredPatients.map((patient) => {
+                  filteredPatients
+                    .slice(
+                      (Math.min(patientsPage, Math.max(1, Math.ceil(filteredPatients.length / PATIENTS_PAGE_SIZE))) - 1) *
+                        PATIENTS_PAGE_SIZE,
+                      Math.min(patientsPage, Math.max(1, Math.ceil(filteredPatients.length / PATIENTS_PAGE_SIZE))) *
+                        PATIENTS_PAGE_SIZE
+                    )
+                    .map((patient) => {
                     const alertBadge = getPatientAlertBadge(patient);
                     const mutInfo = parsePatientMutuelle(patient, mutuelleBillingIds);
                     const isChecked = selectedPatientIds.has(patient.id);
@@ -1973,6 +2055,37 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
               </tbody>
             </table>
           </div>
+          {filteredPatients.length > PATIENTS_PAGE_SIZE && (() => {
+            const totalPages = Math.ceil(filteredPatients.length / PATIENTS_PAGE_SIZE);
+            const safePage = Math.min(patientsPage, totalPages);
+            return (
+              <div className="px-4 py-3 border-t border-slate-100 bg-slate-50/60 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                <span>
+                  Page {safePage} / {totalPages} — {filteredPatients.length} patients
+                </span>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={safePage <= 1}
+                    onClick={() => setPatientsPage((p) => Math.max(1, p - 1))}
+                  >
+                    Précédent
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={safePage >= totalPages}
+                    onClick={() => setPatientsPage((p) => Math.min(totalPages, p + 1))}
+                  >
+                    Suivant
+                  </Button>
+                </div>
+              </div>
+            );
+          })()}
         </CardContent>
       </Card>
 

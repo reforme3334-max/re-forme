@@ -47,6 +47,9 @@ import {
   provisionCollaboratorCredentials,
   isPrimaryAdminEmail,
 } from '../lib/teamUtils';
+import { z } from 'zod';
+import { therapistSchema, collaboratorSchema, formatZodError } from '../lib/validationSchemas';
+import { revalidateCacheTag } from '../lib/queryCache';
 
 export function Settings() {
   const [activeTab, setActiveTab] = useState<'equipe' | 'praticiens' | 'create' | 'documents' | 'import'>(() => {
@@ -165,6 +168,13 @@ export function Settings() {
     }
   };
 
+  const isCurrentUserAdmin = (): boolean => {
+    if (!currentUser) return false;
+    if (isPrimaryAdminEmail(currentUser.email)) return true;
+    const ownProfile = profiles.find((p) => p.id === currentUser.id);
+    return ownProfile?.role === 'admin';
+  };
+
   const loadAllData = async () => {
     setLoading(true);
     try {
@@ -175,8 +185,8 @@ export function Settings() {
       setCurrentUser(sessionUser);
 
       const [therapistsRes, profilesRes] = await Promise.all([
-        supabase.from('therapists').select('*').order('nom'),
-        supabase.from('profiles').select('*').neq('role', 'patient').order('created_at', { ascending: false }),
+        supabase.from('therapists').select('id, nom, prenom, specialite, email, tel, created_at').order('nom'),
+        supabase.from('profiles').select('id, role, permissions, email, created_at').neq('role', 'patient').order('created_at', { ascending: false }),
       ]);
 
       const loadedTherapists = therapistsRes.data || [];
@@ -228,7 +238,7 @@ export function Settings() {
     try {
       const { data, error } = await supabase
         .from('profiles')
-        .select('*')
+        .select('id, role, permissions, email, created_at')
         .neq('role', 'patient')
         .order('created_at', { ascending: false });
 
@@ -249,7 +259,10 @@ export function Settings() {
 
   const fetchTherapists = async (): Promise<any[]> => {
     try {
-      const { data, error } = await supabase.from('therapists').select('*').order('nom');
+      const { data, error } = await supabase
+        .from('therapists')
+        .select('id, nom, prenom, specialite, email, tel, created_at')
+        .order('nom');
       if (error) {
         setTherapistMessage({
           type: 'error',
@@ -273,13 +286,19 @@ export function Settings() {
   const handleAddTherapist = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    const nom = newTherapist.nom.trim();
-    const prenom = newTherapist.prenom.trim();
-
-    if (!nom || !prenom) {
-      setTherapistMessage({ type: 'error', text: 'Le nom et le prénom sont obligatoires.' });
+    const parsedTh = therapistSchema.safeParse({
+      nom: newTherapist.nom,
+      prenom: newTherapist.prenom,
+      specialite: newTherapist.specialite,
+      email: newTherapist.email,
+      tel: newTherapist.tel,
+    });
+    if (!parsedTh.success) {
+      setTherapistMessage({ type: 'error', text: formatZodError(parsedTh.error) });
       return;
     }
+
+    const { nom, prenom, specialite, email: cleanThEmail, tel: cleanThTel } = parsedTh.data;
 
     setTherapistLoading(true);
     setTherapistMessage({ type: '', text: '' });
@@ -288,19 +307,20 @@ export function Settings() {
       const therapistToInsert = {
         nom,
         prenom,
-        specialite: newTherapist.specialite.trim(),
-        email: newTherapist.email.trim().toLowerCase(),
-        tel: newTherapist.tel.trim(),
+        specialite,
+        email: cleanThEmail.toLowerCase(),
+        tel: cleanThTel,
       };
 
       const { data: inserted, error } = await supabase
         .from('therapists')
         .insert([therapistToInsert])
-        .select('*')
+        .select('id, nom, prenom, specialite, email, tel, created_at')
         .single();
 
       if (error) throw error;
 
+      revalidateCacheTag('therapists');
       setNewTherapist({ nom: '', prenom: '', specialite: '', email: '', tel: '' });
       const updatedTherapists = await fetchTherapists();
       await fetchProfiles(updatedTherapists);
@@ -341,13 +361,19 @@ export function Settings() {
     e.preventDefault();
     if (!therapistToEdit) return;
 
-    const nom = editTherapistData.nom.trim();
-    const prenom = editTherapistData.prenom.trim();
-
-    if (!nom || !prenom) {
-      setEditTherapistError('Le nom et le prénom sont obligatoires.');
+    const parsedTh = therapistSchema.safeParse({
+      nom: editTherapistData.nom,
+      prenom: editTherapistData.prenom,
+      specialite: editTherapistData.specialite,
+      email: editTherapistData.email,
+      tel: editTherapistData.tel,
+    });
+    if (!parsedTh.success) {
+      setEditTherapistError(formatZodError(parsedTh.error));
       return;
     }
+
+    const { nom, prenom, specialite, email: cleanThEmail, tel: cleanThTel } = parsedTh.data;
 
     setEditTherapistLoading(true);
     setEditTherapistError('');
@@ -359,18 +385,19 @@ export function Settings() {
         .update({
           nom,
           prenom,
-          specialite: editTherapistData.specialite.trim(),
-          email: editTherapistData.email.trim().toLowerCase(),
-          tel: editTherapistData.tel.trim(),
+          specialite,
+          email: cleanThEmail.toLowerCase(),
+          tel: cleanThTel,
         })
         .eq('id', therapistToEdit.id)
-        .select('*');
+        .select('id, nom, prenom, specialite, email, tel, created_at');
 
       if (error) throw error;
       if (!updatedRows || updatedRows.length === 0) {
         throw new Error('Aucune modification enregistrée (praticien introuvable ou accès refusé).');
       }
 
+      revalidateCacheTag('therapists');
       const updatedTherapists = await fetchTherapists();
       await fetchProfiles(updatedTherapists);
 
@@ -469,6 +496,14 @@ export function Settings() {
   // ============================================================================
 
   const handleUpdateRole = async (profile: ParsedCollaboratorProfile, newRole: string) => {
+    if (!isCurrentUserAdmin()) {
+      showTeamToast('error', "Action réservée à l'administrateur du cabinet.");
+      return;
+    }
+    if (!['admin', 'therapeute', 'secretaire'].includes(newRole)) {
+      showTeamToast('error', 'Rôle invalide.');
+      return;
+    }
     setSavingProfileId(profile.id);
     try {
       const nextModulePerms =
@@ -510,7 +545,7 @@ export function Settings() {
           .from('profiles')
           .update({ role: newRole, permissions: serializedPerms })
           .eq('id', profile.id)
-          .select('*');
+          .select('id, role, permissions, email, created_at');
 
         if (error) throw error;
         if (!updated || updated.length === 0) {
@@ -518,6 +553,8 @@ export function Settings() {
         }
       }
 
+      revalidateCacheTag('team_profiles');
+      revalidateCacheTag('auth_guard');
       await fetchProfiles();
       window.dispatchEvent(new Event('reforme-team-updated'));
       showTeamToast('success', 'Rôle du collaborateur mis à jour avec succès.');
@@ -531,6 +568,10 @@ export function Settings() {
   };
 
   const handleTogglePermission = async (profile: ParsedCollaboratorProfile, permissionId: string) => {
+    if (!isCurrentUserAdmin()) {
+      showTeamToast('error', "Action réservée à l'administrateur du cabinet.");
+      return;
+    }
     if (profile.role === 'admin') return;
 
     const currentPermissions = profile.permissions || [];
@@ -570,7 +611,7 @@ export function Settings() {
           .from('profiles')
           .update({ permissions: serializedPerms })
           .eq('id', profile.id)
-          .select('*');
+          .select('id, role, permissions, email, created_at');
 
         if (error) throw error;
         if (!updated || updated.length === 0) {
@@ -578,6 +619,8 @@ export function Settings() {
         }
       }
 
+      revalidateCacheTag('team_profiles');
+      revalidateCacheTag('auth_guard');
       await fetchProfiles();
       window.dispatchEvent(new Event('reforme-team-updated'));
       showTeamToast('success', 'Permissions enregistrées avec succès.');
@@ -607,18 +650,30 @@ export function Settings() {
   const executeEditCollab = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!collabToEdit) return;
+    if (!isCurrentUserAdmin()) {
+      setEditCollabError("Action réservée à l'administrateur du cabinet.");
+      return;
+    }
+
+    const trimmedNewPassword = editCollabData.newPassword.trim();
+    const parsedCollab = collaboratorSchema.safeParse({
+      email: editCollabData.email,
+      name: editCollabData.name,
+      phone: editCollabData.phone,
+      role: editCollabData.role,
+      password: trimmedNewPassword || undefined,
+    });
+    if (!parsedCollab.success) {
+      setEditCollabError(formatZodError(parsedCollab.error));
+      return;
+    }
 
     setEditCollabLoading(true);
     setEditCollabError('');
 
     try {
-      const nextRole = isPrimaryAdminEmail(editCollabData.email) ? 'admin' : editCollabData.role;
-      const nextEmail = editCollabData.email.trim().toLowerCase();
-      const trimmedNewPassword = editCollabData.newPassword.trim();
-
-      if (trimmedNewPassword.length > 0 && trimmedNewPassword.length < 6) {
-        throw new Error('Le nouveau mot de passe doit contenir au moins 6 caractères.');
-      }
+      const nextRole = isPrimaryAdminEmail(parsedCollab.data.email) ? 'admin' : parsedCollab.data.role;
+      const nextEmail = parsedCollab.data.email.toLowerCase();
 
       const nextModulePerms =
         nextRole === 'admin'
@@ -694,7 +749,7 @@ export function Settings() {
               permissions: serializedPerms,
             })
             .eq('id', collabToEdit.id)
-            .select('*');
+            .select('id, role, permissions, email, created_at');
 
           if (error) throw error;
           if (!updated || updated.length === 0) {
@@ -703,6 +758,8 @@ export function Settings() {
         }
       }
 
+      revalidateCacheTag('team_profiles');
+      revalidateCacheTag('auth_guard');
       await fetchProfiles();
       window.dispatchEvent(new Event('reforme-team-updated'));
       setIsEditCollabModalOpen(false);
@@ -729,6 +786,10 @@ export function Settings() {
 
   const executeDeleteCollab = async () => {
     if (!collabToDelete) return;
+    if (!isCurrentUserAdmin()) {
+      setDeleteCollabError("Action réservée à l'administrateur du cabinet.");
+      return;
+    }
     if (currentUser && collabToDelete.id === currentUser.id) {
       setDeleteCollabError('Vous ne pouvez pas supprimer votre propre compte administrateur actif.');
       return;
@@ -762,11 +823,16 @@ export function Settings() {
 
   const handleBlockEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const target = emailToBlockInput.trim().toLowerCase();
-    if (!target || !target.includes('@')) {
-      showTeamToast('error', 'Veuillez saisir une adresse email valide à bloquer.');
+    if (!isCurrentUserAdmin()) {
+      showTeamToast('error', "Action réservée à l'administrateur du cabinet.");
       return;
     }
+    const parsedEmail = z.string().trim().email('Veuillez saisir une adresse email valide à bloquer.').safeParse(emailToBlockInput);
+    if (!parsedEmail.success) {
+      showTeamToast('error', formatZodError(parsedEmail.error));
+      return;
+    }
+    const target = parsedEmail.data.toLowerCase();
     if (isPrimaryAdminEmail(target) || (currentUser?.email && currentUser.email.trim().toLowerCase() === target)) {
       showTeamToast('error', 'Vous ne pouvez pas bloquer un compte administrateur principal.');
       return;
@@ -786,6 +852,10 @@ export function Settings() {
   };
 
   const handleBlockCollaboratorRow = async (profile: ParsedCollaboratorProfile) => {
+    if (!isCurrentUserAdmin()) {
+      showTeamToast('error', "Action réservée à l'administrateur du cabinet.");
+      return;
+    }
     if (!profile.email) {
       showTeamToast('error', "Veuillez d'abord renseigner l'email de ce collaborateur ou supprimer directement son profil.");
       return;
@@ -811,6 +881,10 @@ export function Settings() {
   };
 
   const handleUnblockEmail = async (targetEmail: string) => {
+    if (!isCurrentUserAdmin()) {
+      showTeamToast('error', "Action réservée à l'administrateur du cabinet.");
+      return;
+    }
     setBlockActionLoading(true);
     try {
       await unblockCollaboratorEmail(supabase, targetEmail);
@@ -841,27 +915,39 @@ export function Settings() {
 
   const handleCreateAccount = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isCurrentUserAdmin()) {
+      setMessage({ type: 'error', text: "Seul l'administrateur du cabinet peut créer des comptes collaborateurs." });
+      return;
+    }
 
-    const cleanEmail = email.trim().toLowerCase();
     const cleanPrenom = collabPrenom.trim();
     const cleanNom = collabNom.trim();
     const cleanPhone = collabPhone.trim();
     const cleanSpecialite = collabSpecialite.trim();
     const fullName = `${cleanPrenom} ${cleanNom}`.trim();
 
-    if (!cleanEmail || !cleanEmail.includes('@')) {
-      setMessage({ type: 'error', text: 'Veuillez saisir une adresse email valide (ex: nom@cabinet.ma).' });
+    const parsedCollab = collaboratorSchema.safeParse({
+      email,
+      name: fullName,
+      phone: cleanPhone,
+      role,
+      password,
+    });
+    if (!parsedCollab.success) {
+      setMessage({ type: 'error', text: formatZodError(parsedCollab.error) });
       return;
     }
+    if (!parsedCollab.data.password) {
+      setMessage({ type: 'error', text: 'Le mot de passe doit contenir au moins 6 caractères.' });
+      return;
+    }
+
+    const cleanEmail = parsedCollab.data.email.toLowerCase();
     if (blockedEmails.includes(cleanEmail)) {
       setMessage({
         type: 'error',
         text: `L'adresse ${cleanEmail} figure dans les accès bloqués. Débloquez-la d'abord dans « Gestion de l'équipe » si vous souhaitez lui redonner accès.`,
       });
-      return;
-    }
-    if (!password || password.length < 6) {
-      setMessage({ type: 'error', text: 'Le mot de passe doit contenir au moins 6 caractères.' });
       return;
     }
     if (role === 'therapeute' && alsoAddAsTherapist && (!cleanNom || !cleanPrenom)) {
@@ -986,6 +1072,9 @@ export function Settings() {
           if (pError) throw pError;
 
           const rows = results.data as any[];
+          if (rows.length > 500) {
+            throw new Error('Import limité à 500 séances par fichier CSV pour des raisons de sécurité.');
+          }
           const newAppointments = [];
           const billingsMap: { [key: string]: any } = {};
           let errorCount = 0;
@@ -1078,7 +1167,7 @@ export function Settings() {
               patient_id: patient.id,
               date_heure: isoDate,
               duree: 30,
-              notes_seance: motif,
+              notes_seance: String(motif || 'Séance de suivi').slice(0, 250),
               statut: finalStatut,
             });
 
@@ -1089,7 +1178,7 @@ export function Settings() {
                   .replace(',', '.')
                   .replace(/[^0-9.-]+/g, '')
               );
-              if (!isNaN(montantNum)) {
+              if (!isNaN(montantNum) && montantNum >= 0 && montantNum <= 1000000) {
                 let finalTypePaiement = 'Patient';
                 if (typePaiementStr) {
                   const tpLow = typePaiementStr.toString().toLowerCase();

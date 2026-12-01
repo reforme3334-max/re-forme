@@ -5,7 +5,7 @@ import { Button } from '../components/ui/button';
 import { Badge } from '../components/ui/badge';
 import { Modal } from '../components/ui/modal';
 import { supabase, supabaseUrl, supabaseAnonKey } from '../lib/supabaseClient';
-import * as XLSX from 'xlsx';
+import { cachedFetch } from '../lib/queryCache';
 import { PainEvolutionChart } from '../components/patients/PainEvolutionChart';
 import { parseYouTubeUrl, parseExercisesFromPatient, saveExercisesForPatient, parsePainLogsFromPatient, savePainLogsForPatient, ExerciseItem, PainLogItem } from '../lib/exercisesService';
 import { getMoroccoNow, getMoroccoTodayStr, parseClinicDate, toClinicIsoString } from '../lib/timeUtils';
@@ -48,6 +48,18 @@ import {
   buildEvaWhatsAppUrl,
   buildRdvWhatsAppUrl,
 } from '../lib/patientNotificationsService';
+import {
+  exerciseVideoSchema,
+  painLogInputSchema,
+  passwordChangeSchema,
+  patientBasicSchema,
+  pathologyFormSchema,
+  appointmentFormSchema,
+  billingAmountSchema,
+  partnerClubSchema,
+  sanitizeSpreadsheetRow,
+  formatZodError,
+} from '../lib/validationSchemas';
 
 interface PatientDetailProps {
   patientId?: string;
@@ -329,12 +341,17 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
   const fetchPatientDetails = async () => {
     setLoading(true);
     
-    // Fetch patient
-    let { data: patientData, error: patientError } = await supabase
+    // Fetch patient with explicit columns
+    const patientCols =
+      'id, nom, prenom, telephone, email, date_naissance, cin, adresse, pathologie, nombre_seances, atcd, forfait_seances, has_access, last_follow_up_date, follow_up_status, notes_antecedents, created_at';
+    const initialRes = await supabase
       .from('patients')
-      .select('*')
+      .select(patientCols)
       .eq('id', patientId)
       .single();
+
+    let patientData: any = initialRes.data;
+    let patientError: any = initialRes.error;
 
     if (patientError) {
       // Fallback without notes_antecedents in case of oversized legacy data
@@ -355,28 +372,23 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
         localStorage.setItem('reforme_preview_patient_id', patientData.id);
       } catch {}
       
-      // Load exercises & pain evaluations synced from Supabase (including duplicate phone rows & localStorage)
+      // Load exercises & pain evaluations synced from Supabase (server-side ilike phone tail filter avoids full table scan)
       try {
         let rawSources: any[] = [patientData];
         const digitsOnly = (patientData.telephone || '').replace(/\D/g, '');
         const tail = digitsOnly.slice(-8);
         if (tail.length === 8 && !/^0+$/.test(tail)) {
-          const { data: lightPhones } = await supabase
+          const { data: tailMatches } = await supabase
             .from('patients')
-            .select('id, telephone');
-          if (lightPhones) {
-            const dupIds = lightPhones
-              .filter(r => r.id !== patientData.id && (r.telephone || '').replace(/\D/g, '').endsWith(tail))
-              .map(r => r.id);
-            if (dupIds.length > 0) {
-              const { data: samePhoneRows } = await supabase
-                .from('patients')
-                .select('id, notes_antecedents, follow_up_status, last_follow_up_date')
-                .in('id', dupIds);
-              if (samePhoneRows && samePhoneRows.length > 0) {
-                rawSources = [patientData, ...samePhoneRows];
-              }
-            }
+            .select('id, telephone, notes_antecedents, follow_up_status, last_follow_up_date')
+            .neq('id', patientData.id)
+            .ilike('telephone', `%${tail}`)
+            .limit(10);
+          const samePhoneRows = (tailMatches || []).filter(
+            (r) => (r.telephone || '').replace(/\D/g, '').endsWith(tail)
+          );
+          if (samePhoneRows.length > 0) {
+            rawSources = [patientData, ...samePhoneRows];
           }
         }
         const loadedExercises = parseExercisesFromPatient(rawSources, patientData.id);
@@ -396,16 +408,45 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
         }
       } catch(e) { console.warn('Error loading exercises & pain logs', e); }
       setForfait(patientData.forfait_seances || 0);
-
     }
 
-    // Fetch appointments
-    const { data: apptData } = await supabase
-      .from('appointments')
-      .select('*')
-      .eq('patient_id', patientId)
-      .order('date_heure', { ascending: false });
-      
+    // Parallelize all patient-scoped and reference queries in one round-trip
+    const [apptRes, billingRes, treatmentRes, motifsRes, therRes, loadedClubs] = await Promise.all([
+      supabase
+        .from('appointments')
+        .select('id, patient_id, therapist_id, date_heure, duree, statut, notes_seance, created_at')
+        .eq('patient_id', patientId)
+        .order('date_heure', { ascending: false }),
+      supabase
+        .from('billings')
+        .select('id, patient_id, appointment_id, montant, type_paiement, statut, date_facturation, appointments(id, date_heure, statut)')
+        .eq('patient_id', patientId)
+        .order('date_facturation', { ascending: false }),
+      supabase
+        .from('treatments')
+        .select('id, patient_id, motif, nombre_seances_prescrites, date_debut, medecin_prescripteur, statut, created_at')
+        .eq('patient_id', patientId)
+        .order('created_at', { ascending: false }),
+      cachedFetch(
+        'seance_motifs:all',
+        async () => {
+          const { data } = await supabase.from('seance_motifs').select('nom');
+          return data || [];
+        },
+        { ttlMs: 120_000, tags: ['motifs'] }
+      ),
+      cachedFetch(
+        'therapists:id_nom_prenom',
+        async () => {
+          const { data } = await supabase.from('therapists').select('id, nom, prenom').order('nom');
+          return data || [];
+        },
+        { ttlMs: 120_000, tags: ['therapists'] }
+      ),
+      fetchPartnerClubs(supabase, patientData ? [patientData] : []),
+    ]);
+
+    const apptData = apptRes.data;
     if (apptData) {
       const mappedAppts = apptData.map(app => {
         const meta = parseAppointmentNoteMetadata(app.notes_seance);
@@ -419,48 +460,27 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       setAppointments(mappedAppts);
     }
 
-    // Fetch billings
-    const { data: billingData } = await supabase
-      .from('billings')
-      .select('*, appointments(id, date_heure, statut)')
-      .eq('patient_id', patientId)
-      .order('date_facturation', { ascending: false });
-      
-    if (billingData) {
-      setBillings(sanitizeBillings(billingData, apptData || []));
+    if (billingRes.data) {
+      setBillings(sanitizeBillings(billingRes.data, apptData || []));
     }
 
-    // Fetch treatments
-    const { data: treatmentData } = await supabase
-      .from('treatments')
-      .select('*')
-      .eq('patient_id', patientId)
-      .order('created_at', { ascending: false });
-
-    if (treatmentData) {
-      setTreatments(treatmentData);
+    if (treatmentRes.data) {
+      setTreatments(treatmentRes.data);
     }
 
-    // Fetch motifs
-    const { data: motifsData } = await supabase.from('seance_motifs').select('nom');
-    if (motifsData) {
-      const dbMotifs = motifsData.map(m => m.nom);
+    if (motifsRes) {
+      const dbMotifs = motifsRes.map((m: any) => m.nom);
       const allMotifs = Array.from(new Set([...MOTIFS_SEANCE, ...dbMotifs]));
       setMotifs(allMotifs);
     } else {
       setMotifs(MOTIFS_SEANCE);
     }
 
-    // Fetch therapists
-    const { data: therData } = await supabase.from('therapists').select('id, nom, prenom').order('nom');
-    if (therData) {
-      setTherapists(therData);
+    if (therRes) {
+      setTherapists(therRes);
     }
 
-    // Fetch partner sports clubs
-    const loadedClubs = await fetchPartnerClubs(supabase, patientData ? [patientData] : []);
     setPartnerClubs(loadedClubs);
-
     setLoading(false);
   };
 
@@ -560,17 +580,32 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
 
   const handleAddVideo = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newVideoUrl || !newVideoTitle) return;
+    const parsedVideo = exerciseVideoSchema.safeParse({
+      title: newVideoTitle,
+      url: newVideoUrl,
+      instructions: newVideoInstructions,
+    });
+    if (!parsedVideo.success) {
+      setVideoSuccessNotice(formatZodError(parsedVideo.error));
+      setTimeout(() => setVideoSuccessNotice(''), 4500);
+      return;
+    }
     setSavingVideo(true);
 
-    const parsed = parseYouTubeUrl(newVideoUrl);
+    const parsed = parseYouTubeUrl(parsedVideo.data.url);
+    if (!parsed.embedUrl) {
+      setSavingVideo(false);
+      setVideoSuccessNotice('URL vidéo invalide ou non autorisée.');
+      setTimeout(() => setVideoSuccessNotice(''), 4500);
+      return;
+    }
     const newEx: ExerciseItem = {
       id: Date.now().toString(),
-      title: newVideoTitle.trim(),
-      url: parsed.embedUrl || newVideoUrl.trim(),
-      originalUrl: parsed.watchUrl || newVideoUrl.trim(),
+      title: parsedVideo.data.title,
+      url: parsed.embedUrl,
+      originalUrl: parsed.watchUrl || parsedVideo.data.url,
       thumbnailUrl: parsed.thumbnailUrl,
-      instructions: newVideoInstructions.trim() || undefined,
+      instructions: parsedVideo.data.instructions || undefined,
       type: 'youtube',
       date: new Date().toISOString()
     };
@@ -615,13 +650,19 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
   const handleSavePractitionerPain = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!patient) return;
+    const parsedPain = painLogInputSchema.safeParse({
+      score: Number(practitionerPainScore),
+      note: practitionerPainNote,
+      date: practitionerPainDate,
+    });
+    if (!parsedPain.success) return;
     setPractitionerPainLoading(true);
     try {
       const dateObj = new Date(practitionerPainDate + 'T12:00:00');
       const newEntry: PainLogItem = {
         id: Date.now().toString(),
-        score: practitionerPainScore,
-        note: practitionerPainNote.trim() || 'Évaluation en consultation',
+        score: parsedPain.data.score,
+        note: parsedPain.data.note || 'Évaluation en consultation',
         date: dateObj.toISOString(),
         author: 'praticien'
       };
@@ -800,12 +841,17 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       setAccessMessage({ type: 'error', text: 'Le patient doit avoir un numéro de téléphone renseigné.' });
       return;
     }
+    const parsedPwd = passwordChangeSchema.safeParse({ password: accessPassword });
+    if (!parsedPwd.success) {
+      setAccessMessage({ type: 'error', text: formatZodError(parsedPwd.error) });
+      return;
+    }
 
     setAccessLoading(true);
     setAccessMessage({ type: '', text: '' });
 
     try {
-      const savedPlainPassword = accessPassword.trim();
+      const savedPlainPassword = parsedPwd.data.password;
       const result = await provisionOrResetPatientAccess(
         supabase,
         supabaseUrl,
@@ -843,6 +889,10 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
     e.preventDefault();
     if (!selectedAppointmentId || !noteContent.trim()) {
       setNoteMessage({ type: 'error', text: 'Veuillez sélectionner une séance et saisir une note.' });
+      return;
+    }
+    if (noteContent.trim().length > 1000) {
+      setNoteMessage({ type: 'error', text: 'La note clinique ne doit pas dépasser 1000 caractères.' });
       return;
     }
 
@@ -886,34 +936,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
 
   const handleEditPatient = async (e: React.FormEvent) => {
     e.preventDefault();
-    setEditPatientLoading(true);
     setEditPatientMessage({ type: '', text: '' });
-
-    let resolvedClub = editPatientData.club || '';
-    if (resolvedClub === '__NEW__') {
-      const cleanNewName = newInlineClubName.replace(/[\[\]\|]/g, '').trim();
-      if (!cleanNewName) {
-        setEditPatientLoading(false);
-        setEditPatientMessage({ type: 'error', text: 'Veuillez saisir le nom du nouveau club sportif.' });
-        return;
-      }
-      try {
-        await upsertPartnerClub(supabase, {
-          name: cleanNewName,
-          sport: newInlineClubSport || 'Football',
-        });
-      } catch (clubErr: any) {
-        console.warn('Could not persist club in admin registry, saving on patient directly:', clubErr);
-      }
-      resolvedClub = cleanNewName;
-    }
-
-    const serializedAtcd = serializeAtcdWithMutuelle(
-      editPatientData.cleanAtcd ?? editPatientData.atcd ?? '',
-      Boolean(editPatientData.isMutualiste),
-      editPatientData.isMutualiste ? editPatientData.organismeMutuelle || 'CNOPS' : '',
-      resolvedClub
-    );
 
     const parsedNbSeances =
       editPatientData.nombre_seances === '' ||
@@ -922,15 +945,61 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
         ? null
         : Math.max(0, parseInt(String(editPatientData.nombre_seances), 10) || 0);
 
-    const updatePayload: Record<string, any> = {
+    const parsedPat = patientBasicSchema.safeParse({
       nom: editPatientData.nom,
       prenom: editPatientData.prenom,
-      telephone: editPatientData.telephone,
-      email: editPatientData.email,
-      date_naissance: editPatientData.date_naissance || null,
-      cin: editPatientData.cin,
-      adresse: editPatientData.adresse,
-      pathologie: editPatientData.pathologie,
+      telephone: editPatientData.telephone || '',
+      email: editPatientData.email || '',
+      date_naissance: editPatientData.date_naissance || '',
+      cin: editPatientData.cin || '',
+      adresse: editPatientData.adresse || '',
+      pathologie: editPatientData.pathologie || '',
+      atcd: editPatientData.cleanAtcd ?? editPatientData.atcd ?? '',
+      nombre_seances: parsedNbSeances,
+    });
+    if (!parsedPat.success) {
+      setEditPatientMessage({ type: 'error', text: formatZodError(parsedPat.error) });
+      return;
+    }
+
+    let resolvedClub = editPatientData.club || '';
+    if (resolvedClub === '__NEW__') {
+      const cleanNewName = newInlineClubName.replace(/[\[\]\|]/g, '').trim();
+      const parsedClubName = partnerClubSchema.shape.name.safeParse(cleanNewName);
+      if (!parsedClubName.success) {
+        setEditPatientMessage({ type: 'error', text: formatZodError(parsedClubName.error) });
+        return;
+      }
+      setEditPatientLoading(true);
+      try {
+        await upsertPartnerClub(supabase, {
+          name: parsedClubName.data,
+          sport: newInlineClubSport || 'Football',
+        });
+      } catch (clubErr: any) {
+        console.warn('Could not persist club in admin registry, saving on patient directly:', clubErr);
+      }
+      resolvedClub = parsedClubName.data;
+    } else {
+      setEditPatientLoading(true);
+    }
+
+    const serializedAtcd = serializeAtcdWithMutuelle(
+      parsedPat.data.atcd ?? '',
+      Boolean(editPatientData.isMutualiste),
+      editPatientData.isMutualiste ? editPatientData.organismeMutuelle || 'CNOPS' : '',
+      resolvedClub
+    );
+
+    const updatePayload: Record<string, any> = {
+      nom: parsedPat.data.nom,
+      prenom: parsedPat.data.prenom,
+      telephone: parsedPat.data.telephone || '',
+      email: parsedPat.data.email || '',
+      date_naissance: parsedPat.data.date_naissance || null,
+      cin: parsedPat.data.cin || '',
+      adresse: parsedPat.data.adresse || '',
+      pathologie: parsedPat.data.pathologie || '',
       atcd: serializedAtcd,
     };
 
@@ -988,12 +1057,24 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
 
   const handleNewTreatment = async (e: React.FormEvent) => {
     e.preventDefault();
-    setNewTreatmentLoading(true);
     setNewTreatmentMessage({ type: '', text: '' });
 
     const effectiveNewSeances = canEditSessionCount
       ? Math.max(1, Number(newTreatmentData.nombre_seances_prescrites) || 1)
       : Math.max(1, Number(patient?.nombre_seances) || 10);
+
+    const parsedTr = pathologyFormSchema.safeParse({
+      motif: newTreatmentData.motif,
+      nombre_seances_prescrites: effectiveNewSeances,
+      date_debut: newTreatmentData.date_debut || getMoroccoTodayStr(),
+      medecin_prescripteur: newTreatmentData.medecin_prescripteur || '',
+      statut: newTreatmentData.statut === 'Terminé' ? 'Terminé' : 'En cours',
+    });
+    if (!parsedTr.success) {
+      setNewTreatmentMessage({ type: 'error', text: formatZodError(parsedTr.error) });
+      return;
+    }
+    setNewTreatmentLoading(true);
 
     try {
       await supabase
@@ -1067,10 +1148,21 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
   const handleUpdateTreatment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!treatmentToEdit?.id) return;
-    setEditTreatmentLoading(true);
     setEditTreatmentMessage({ type: '', text: '' });
 
     const parsedSeances = Math.max(1, Number(treatmentToEdit.nombre_seances_prescrites) || 1);
+    const parsedTr = pathologyFormSchema.safeParse({
+      motif: treatmentToEdit.motif,
+      nombre_seances_prescrites: parsedSeances,
+      date_debut: treatmentToEdit.date_debut || '',
+      medecin_prescripteur: treatmentToEdit.medecin_prescripteur || '',
+      statut: treatmentToEdit.statut === 'Terminé' ? 'Terminé' : 'En cours',
+    });
+    if (!parsedTr.success) {
+      setEditTreatmentMessage({ type: 'error', text: formatZodError(parsedTr.error) });
+      return;
+    }
+    setEditTreatmentLoading(true);
     const payload: Record<string, any> = {
       motif: treatmentToEdit.motif,
       date_debut: treatmentToEdit.date_debut || null,
@@ -1150,9 +1242,16 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
   const handleSaveAppointmentTime = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!appointmentToEdit || !editAppDate || !editAppTime) return;
+    const parsedAppt = appointmentFormSchema.safeParse({
+      patientId: patientId || appointmentToEdit.patient_id,
+      date: editAppDate,
+      time: editAppTime,
+      motif: editAppMotif,
+    });
+    if (!parsedAppt.success) return;
     setEditAppLoading(true);
 
-    const trimmedMotif = editAppMotif.trim() || 'Séance de Suivi';
+    const trimmedMotif = parsedAppt.data.motif || 'Séance de Suivi';
     await ensureMotifExists(trimmedMotif);
 
     const newIso = toClinicIsoString(editAppDate, editAppTime);
@@ -1265,11 +1364,17 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
     if (!billingToEdit || !isAdmin) return;
 
     const rawAmount = parseFloat(editBillingForm.montant);
-    if (isNaN(rawAmount) || rawAmount < 0) {
-      setEditBillingError('Veuillez saisir un montant valide.');
+    const parsedBill = billingAmountSchema.safeParse({
+      montant: rawAmount,
+      type_paiement: editBillingForm.type_paiement,
+      statut: editBillingForm.statut,
+      reference: editBillingForm.reference,
+    });
+    if (!parsedBill.success) {
+      setEditBillingError(formatZodError(parsedBill.error));
       return;
     }
-    const parsedAmount = roundMoney(rawAmount);
+    const parsedAmount = roundMoney(parsedBill.data.montant);
 
     setEditBillingLoading(true);
     setEditBillingError('');
@@ -1411,8 +1516,18 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
 
   const handleNewAppointment = async (e: React.FormEvent) => {
     e.preventDefault();
-    setNewAppointmentLoading(true);
     setNewAppointmentMessage({ type: '', text: '' });
+    const parsedAppt = appointmentFormSchema.safeParse({
+      patientId: patientId || '',
+      date: newAppointmentDate,
+      time: newAppointmentTime,
+      motif: newAppointmentMotif,
+    });
+    if (!parsedAppt.success) {
+      setNewAppointmentMessage({ type: 'error', text: formatZodError(parsedAppt.error) });
+      return;
+    }
+    setNewAppointmentLoading(true);
 
     await ensureMotifExists(newAppointmentMotif);
 
@@ -1526,7 +1641,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
     setDocTemplates(latest);
     const linkedAppt = Array.isArray(bill.appointments) ? bill.appointments[0] : bill.appointments;
     const resolvedRef = getBillingDisplayReference(bill, latest, customInvoiceRefs);
-    exportPatientReceiptPDF(latest, {
+    await exportPatientReceiptPDF(latest, {
       patient,
       billing: bill,
       appointment: linkedAppt,
@@ -1547,7 +1662,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       setCustomInvoiceRefs(updated);
       setInvoiceRefDirty(false);
     }
-    exportPatientInvoicePDF(latest, {
+    await exportPatientInvoicePDF(latest, {
       patient,
       billings,
       invoiceNumber: activeRef,
@@ -1568,7 +1683,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       setCustomInvoiceRefs(updated);
       setInvoiceRefDirty(false);
     }
-    exportPatientInvoiceExcel(latest, {
+    await exportPatientInvoiceExcel(latest, {
       patient,
       billings,
       invoiceNumber: activeRef,
@@ -1576,15 +1691,18 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
     });
   };
 
-  const exportHistoryToExcel = () => {
+  const exportHistoryToExcel = async () => {
+    const XLSX = await import('xlsx');
     const completedAppointments = [...appointments]
       .filter((a) => a.statut === 'Effectué')
       .sort((a, b) => parseClinicDate(a.date_heure).getTime() - parseClinicDate(b.date_heure).getTime());
-    const data = completedAppointments.map((app, idx) => ({
-      'N°': idx + 1,
-      'Date': parseClinicDate(app.date_heure).toLocaleDateString('fr-FR'),
-      'Nature des soins': app.notes_seance || 'Séance de kinésithérapie',
-    }));
+    const data = completedAppointments.map((app, idx) =>
+      sanitizeSpreadsheetRow({
+        'N°': idx + 1,
+        'Date': parseClinicDate(app.date_heure).toLocaleDateString('fr-FR'),
+        'Nature des soins': app.notes_seance || 'Séance de kinésithérapie',
+      })
+    );
 
     const ws = XLSX.utils.json_to_sheet(data);
     const wb = XLSX.utils.book_new();
@@ -1595,7 +1713,7 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
   const generateCalendarPDF = async () => {
     const latest = await fetchDocumentTemplates(supabase);
     setDocTemplates(latest);
-    exportCareCalendarPDF(latest, {
+    await exportCareCalendarPDF(latest, {
       patient,
       appointments,
       treatments,

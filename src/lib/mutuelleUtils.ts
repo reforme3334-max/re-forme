@@ -1,4 +1,5 @@
 import { SupabaseClient } from '@supabase/supabase-js';
+import { cachedFetch, revalidateCacheTag } from './queryCache';
 
 export const ORGANISMES_MUTUELLE = [
   'CNOPS',
@@ -178,13 +179,20 @@ export async function fetchPartnerClubs(
   const clubMap = new Map<string, PartnerClub>();
 
   try {
-    const { data: admins } = await supabaseClient
-      .from('profiles')
-      .select('permissions')
-      .eq('role', 'admin')
-      .order('created_at', { ascending: true });
+    const admins = await cachedFetch(
+      'partner_clubs:admins',
+      async () => {
+        const { data } = await supabaseClient
+          .from('profiles')
+          .select('permissions, created_at')
+          .eq('role', 'admin')
+          .order('created_at', { ascending: true });
+        return data || [];
+      },
+      { ttlMs: 120_000, tags: ['partner_clubs'] }
+    );
 
-    for (const admin of admins || []) {
+    for (const admin of admins) {
       const rawArr: string[] = Array.isArray(admin?.permissions) ? admin.permissions : [];
       for (const item of rawArr) {
         if (typeof item === 'string' && item.startsWith(CLUB_CONV_PREFIX)) {
@@ -255,7 +263,7 @@ export async function upsertPartnerClub(
 
   const { data: admins, error } = await supabaseClient
     .from('profiles')
-    .select('*')
+    .select('id, permissions, created_at')
     .eq('role', 'admin')
     .order('created_at', { ascending: true });
 
@@ -360,6 +368,7 @@ export async function upsertPartnerClub(
         .eq('id', secAdmin.id);
     }
   }
+  revalidateCacheTag('partner_clubs');
 }
 
 /**
@@ -375,7 +384,7 @@ export async function removePartnerClub(
 
   const { data: admins } = await supabaseClient
     .from('profiles')
-    .select('*')
+    .select('id, permissions')
     .eq('role', 'admin');
 
   for (const admin of admins || []) {
@@ -434,4 +443,6 @@ export async function removePartnerClub(
       await supabaseClient.from('patients').update({ atcd: updatedAtcd }).eq('id', p.id);
     }
   }
+
+  revalidateCacheTag('partner_clubs');
 }
