@@ -22,6 +22,7 @@ import {
   revalidateCacheTag,
   shouldRunFocusRefetch,
 } from '../../lib/queryCache';
+import { resetPreloadSchedule, scheduleRoleBasedPreload } from '../../lib/routePreloader';
 
 interface ProtectedRouteProps {
   children: React.ReactNode;
@@ -112,6 +113,7 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
       }
       if (event === 'SIGNED_OUT') {
         clearQueryCache();
+        resetPreloadSchedule();
         updateAuthorized(false);
         window.location.hash = 'login';
       } else if (event === 'SIGNED_IN' && session) {
@@ -136,6 +138,7 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
 
   const kickOutSession = async (reason?: string) => {
     clearQueryCache();
+    resetPreloadSchedule();
     updateAuthorized(false);
     if (reason) {
       try {
@@ -330,6 +333,11 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
           blocked: false,
           verifiedAt: Date.now(),
         });
+        scheduleRoleBasedPreload(
+          effectiveRole,
+          parsed.permissions || [],
+          window.location.hash
+        );
 
         // If a patient account navigated to a staff-only page, redirect them back to their portal without signing out
         if ((effectiveRole === 'patient' || isPatientEmail) && !(checkRoles && allowedRoles?.includes('patient'))) {

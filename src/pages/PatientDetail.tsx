@@ -64,7 +64,12 @@ import {
   partnerClubSchema,
   sanitizeSpreadsheetRow,
   formatZodError,
+  UUID_REGEX,
 } from '../lib/validationSchemas';
+import {
+  diagnoseAppointmentSaveFailure,
+  AppointmentInsertLogPayload,
+} from '../lib/appointmentDiagnostics';
 
 interface PatientDetailProps {
   patientId?: string;
@@ -491,10 +496,19 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
     const parts = motif.split(/\s*(?:\+|\/|&)\s*/).map(p => p.trim()).filter(Boolean);
     for (const part of parts) {
       if (!motifs.some(m => m.toLowerCase() === part.toLowerCase())) {
-        const { error } = await supabase.from('seance_motifs').insert([{ nom: part }]);
-        if (!error) {
-          invalidateClinicDatasets('motifs');
-          setMotifs(prev => [...prev, part]);
+        try {
+          const { error } = await supabase.from('seance_motifs').insert([{ nom: part }]);
+          if (!error) {
+            invalidateClinicDatasets('motifs');
+            setMotifs(prev => [...prev, part]);
+          } else {
+            console.warn('[PatientDetail][EnsureMotif] Insertion ignorée sur seance_motifs:', {
+              code: error.code,
+              message: error.message,
+            });
+          }
+        } catch (motifErr: any) {
+          console.warn('[PatientDetail][EnsureMotif] Exception non bloquante:', motifErr?.message || motifErr);
         }
       }
     }
@@ -1533,15 +1547,27 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
       motif: newAppointmentMotif,
     });
     if (!parsedAppt.success) {
-      setNewAppointmentMessage({ type: 'error', text: formatZodError(parsedAppt.error) });
+      const validationMsg = formatZodError(parsedAppt.error);
+      console.warn('[PatientDetail][AddAppointment] Échec validation formulaire:', {
+        issues: parsedAppt.error.issues.map((i) => ({ path: i.path.join('.'), code: i.code, message: i.message })),
+      });
+      setNewAppointmentMessage({ type: 'error', text: validationMsg });
       return;
     }
-    setNewAppointmentLoading(true);
 
-    await ensureMotifExists(newAppointmentMotif);
+    if (!patientId || !UUID_REGEX.test(patientId)) {
+      console.warn('[PatientDetail][AddAppointment] patientId invalide:', { patientId });
+      setNewAppointmentMessage({
+        type: 'error',
+        text: 'Identifiant patient invalide. Veuillez recharger le dossier patient.',
+      });
+      return;
+    }
+
+    setNewAppointmentLoading(true);
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
     const dateHeure = toClinicIsoString(newAppointmentDate, newAppointmentTime);
-
     const validTherapistIds = therapists.map(t => t.id);
     const therapistIdToInsert = validTherapistIds.includes(newAppointmentTherapist) ? newAppointmentTherapist : null;
 
@@ -1551,28 +1577,53 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
         ? activePathologyEpisode.id
         : '');
 
-    // Store therapist & pathology metadata safely inside notes_seance
-    const dbNotes = buildAppointmentNoteWithMetadata({
-      text: newAppointmentMotif,
-      therapistId: therapistIdToInsert,
-      pathologyId: effectivePathoId || null,
-    });
+    const logPayload: AppointmentInsertLogPayload = {
+      flow: 'patient_dossier_modal',
+      patient_id: patientId,
+      therapist_id_column: null,
+      therapist_id_metadata: therapistIdToInsert,
+      pathology_id_metadata: effectivePathoId || null,
+      date_heure: dateHeure,
+      statut: 'Confirmé',
+      duree: 30,
+    };
 
-    const { error } = await supabase
-      .from('appointments')
-      .insert([{
-        patient_id: patientId,
-        therapist_id: null, // Always null in DB to prevent foreign key constraint violation
-        date_heure: dateHeure,
-        statut: 'Confirmé',
-        notes_seance: dbNotes,
-        duree: 30
-      }]);
+    try {
+      console.info('[PatientDetail][AddAppointment] Démarrage création RDV:', logPayload);
 
-    setNewAppointmentLoading(false);
-    if (error) {
-      setNewAppointmentMessage({ type: 'error', text: error.message });
-    } else {
+      await ensureMotifExists(newAppointmentMotif);
+
+      // Store therapist & pathology metadata safely inside notes_seance
+      const dbNotes = buildAppointmentNoteWithMetadata({
+        text: newAppointmentMotif,
+        therapistId: therapistIdToInsert,
+        pathologyId: effectivePathoId || null,
+      });
+
+      const { data: insertedRows, error } = await supabase
+        .from('appointments')
+        .insert([{
+          patient_id: patientId,
+          therapist_id: null, // Always null in DB to prevent foreign key constraint violation
+          date_heure: dateHeure,
+          statut: 'Confirmé',
+          notes_seance: dbNotes,
+          duree: 30
+        }])
+        .select('id, patient_id, date_heure, statut');
+
+      if (error) {
+        const diagnosis = await diagnoseAppointmentSaveFailure(supabase, error, logPayload);
+        setNewAppointmentMessage({ type: 'error', text: diagnosis.userMessage });
+        return;
+      }
+
+      const elapsedMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+      console.info('[PatientDetail][AddAppointment] Succès insertion RDV:', {
+        appointmentId: insertedRows?.[0]?.id || null,
+        elapsedMs,
+      });
+
       invalidateClinicDatasets('appointments');
       setNewAppointmentMessage({ type: 'success', text: 'Rendez-vous ajouté avec succès' });
       fetchPatientDetails();
@@ -1582,6 +1633,11 @@ export function PatientDetail({ patientId, returnRoute }: PatientDetailProps) {
         setNewAppointmentTime('');
         setNewAppointmentMessage({ type: '', text: '' });
       }, 1500);
+    } catch (unexpectedErr: any) {
+      const diagnosis = await diagnoseAppointmentSaveFailure(supabase, unexpectedErr, logPayload);
+      setNewAppointmentMessage({ type: 'error', text: diagnosis.userMessage });
+    } finally {
+      setNewAppointmentLoading(false);
     }
   };
 

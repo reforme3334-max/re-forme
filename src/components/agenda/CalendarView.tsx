@@ -31,7 +31,9 @@ import {
   appointmentFormSchema,
   billingAmountSchema,
   formatZodError,
+  UUID_REGEX,
 } from '@/lib/validationSchemas';
+import { diagnoseAppointmentSaveFailure, AppointmentInsertLogPayload } from '@/lib/appointmentDiagnostics';
 import {
   cachedFetch,
   cachedFetchSWR,
@@ -295,10 +297,19 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     const parts = motif.split(/\s*(?:\+|\/|&)\s*/).map(p => p.trim()).filter(Boolean);
     for (const part of parts) {
       if (!motifs.some(m => m.toLowerCase() === part.toLowerCase())) {
-        const { error } = await supabase.from('seance_motifs').insert([{ nom: part }]);
-        if (!error) {
-          invalidateClinicDatasets('motifs');
-          setMotifs(prev => [...prev, part]);
+        try {
+          const { error } = await supabase.from('seance_motifs').insert([{ nom: part }]);
+          if (!error) {
+            invalidateClinicDatasets('motifs');
+            setMotifs(prev => [...prev, part]);
+          } else {
+            console.warn('[Agenda][EnsureMotif] Insertion ignorée sur seance_motifs:', {
+              code: error.code,
+              message: error.message,
+            });
+          }
+        } catch (motifErr: any) {
+          console.warn('[Agenda][EnsureMotif] Exception non bloquante:', motifErr?.message || motifErr);
         }
       }
     }
@@ -458,6 +469,7 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     setErrorMsg(null);
 
     if (!selectedDate || isNaN(selectedDate.getTime())) {
+      console.warn('[Agenda][AddAppointment] Date sélectionnée invalide ou manquante:', { selectedDate });
       setErrorMsg('Veuillez sélectionner une date valide.');
       return;
     }
@@ -470,16 +482,22 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
       motif: newAppointmentMotif,
     });
     if (!parsedAppt.success) {
-      setErrorMsg(formatZodError(parsedAppt.error));
+      const validationMsg = formatZodError(parsedAppt.error);
+      console.warn('[Agenda][AddAppointment] Échec validation formulaire:', {
+        issues: parsedAppt.error.issues.map((i) => ({ path: i.path.join('.'), code: i.code, message: i.message })),
+      });
+      setErrorMsg(validationMsg);
+      return;
+    }
+
+    if (!UUID_REGEX.test(selectedPatient)) {
+      console.warn('[Agenda][AddAppointment] patientId invalide (non-UUID):', { selectedPatient });
+      setErrorMsg('Identifiant patient invalide. Veuillez sélectionner à nouveau le patient.');
       return;
     }
 
     setLoading(true);
-    
-    await ensureMotifExists(newAppointmentMotif);
-
-    // Combine selectedDate and newAppointmentTime in Morocco clinic time
-    const isoDateHeure = toClinicIsoString(formattedSelectedDate, newAppointmentTime);
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
     // Ensure the selected therapist still exists in DB to prevent foreign key violation
     const validTherapistIds = therapists.map(t => t.id);
@@ -494,25 +512,54 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
       }
     }
 
-    const dbNotes = buildAppointmentNoteWithMetadata({
-      text: newAppointmentMotif,
-      therapistId: therapistIdToInsert,
-      pathologyId: resolvedPathoId,
-    });
+    // Combine selectedDate and newAppointmentTime in Morocco clinic time
+    const isoDateHeure = toClinicIsoString(formattedSelectedDate, newAppointmentTime);
+    const logPayload: AppointmentInsertLogPayload = {
+      flow: 'agenda_modal',
+      patient_id: selectedPatient,
+      therapist_id_column: null,
+      therapist_id_metadata: therapistIdToInsert,
+      pathology_id_metadata: resolvedPathoId,
+      date_heure: isoDateHeure,
+      statut: 'Confirmé',
+      duree: 30,
+    };
 
-    const { error } = await supabase
-      .from('appointments')
-      .insert([{
-        patient_id: selectedPatient,
-        therapist_id: null, // Always null in DB to prevent foreign key constraint violation
-        date_heure: isoDateHeure,
-        notes_seance: dbNotes,
-        statut: 'Confirmé',
-        duree: 30
-      }]);
+    try {
+      console.info('[Agenda][AddAppointment] Démarrage création RDV:', logPayload);
 
-    setLoading(false);
-    if (!error) {
+      await ensureMotifExists(newAppointmentMotif);
+
+      const dbNotes = buildAppointmentNoteWithMetadata({
+        text: newAppointmentMotif,
+        therapistId: therapistIdToInsert,
+        pathologyId: resolvedPathoId,
+      });
+
+      const { data: insertedRows, error } = await supabase
+        .from('appointments')
+        .insert([{
+          patient_id: selectedPatient,
+          therapist_id: null, // Always null in DB to prevent foreign key constraint violation
+          date_heure: isoDateHeure,
+          notes_seance: dbNotes,
+          statut: 'Confirmé',
+          duree: 30
+        }])
+        .select('id, patient_id, date_heure, statut');
+
+      if (error) {
+        const diagnosis = await diagnoseAppointmentSaveFailure(supabase, error, logPayload);
+        setErrorMsg(diagnosis.userMessage);
+        return;
+      }
+
+      const elapsedMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+      console.info('[Agenda][AddAppointment] Succès insertion RDV:', {
+        appointmentId: insertedRows?.[0]?.id || null,
+        elapsedMs,
+      });
+
       const savedPatient = patients.find((p) => p.id === selectedPatient);
       const apptDateObj = parseClinicDate(isoDateHeure);
       const dateStr = !isNaN(apptDateObj.getTime())
@@ -543,8 +590,11 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
       setSelectedPatient('');
       setNewAppointmentPathologyId('');
       fetchAppointments(true);
-    } else {
-      setErrorMsg("Erreur d'ajout : " + error.message);
+    } catch (unexpectedErr: any) {
+      const diagnosis = await diagnoseAppointmentSaveFailure(supabase, unexpectedErr, logPayload);
+      setErrorMsg(diagnosis.userMessage);
+    } finally {
+      setLoading(false);
     }
   };
 

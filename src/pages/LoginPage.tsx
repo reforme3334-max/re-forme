@@ -35,7 +35,11 @@ import {
   setCachedValue,
   setCachedAuthSnapshot,
 } from '../lib/queryCache';
-import { preloadRouteChunk } from '../App';
+import {
+  preloadPrimaryRouteForRole,
+  preloadRouteChunk,
+  resetPreloadSchedule,
+} from '../lib/routePreloader';
 
 export function LoginPage() {
   const [email, setEmail] = useState('');
@@ -143,6 +147,7 @@ export function LoginPage() {
 
   const handleDisconnectActiveBanner = async () => {
     clearQueryCache();
+    resetPreloadSchedule();
     clearStoredAuthSession();
     await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
     setExistingSessionBanner(null);
@@ -439,7 +444,7 @@ export function LoginPage() {
           blocked: false,
           verifiedAt: Date.now(),
         });
-        preloadRouteChunk('espace-club');
+        preloadPrimaryRouteForRole('club', [], 'espace-club');
         try {
           sessionStorage.removeItem('reforme_portal_patient_phone');
           sessionStorage.removeItem('reforme_portal_patient_id');
@@ -462,7 +467,7 @@ export function LoginPage() {
           blocked: false,
           verifiedAt: Date.now(),
         });
-        preloadRouteChunk('dashboard');
+        preloadPrimaryRouteForRole('admin', parsedAdmin.permissions || [], 'dashboard');
         try {
           sessionStorage.removeItem('reforme_portal_patient_phone');
           sessionStorage.removeItem('reforme_portal_patient_id');
@@ -488,11 +493,12 @@ export function LoginPage() {
         }
 
         const parsedStaff = parseCollaboratorProfile({ ...profile, role }, [], authenticatedUser);
+        const resolvedStaffPerms = parsedStaff.permissions || effectivePerms;
         setCachedAuthSnapshot({
           userId: authenticatedUser.id,
           email: effectiveAuthEmail,
           role,
-          permissions: parsedStaff.permissions || effectivePerms,
+          permissions: resolvedStaffPerms,
           isClub: false,
           isPatient: false,
           blocked: false,
@@ -509,7 +515,7 @@ export function LoginPage() {
         } else if (effectivePerms.includes('settings')) {
           targetRoute = 'settings';
         }
-        preloadRouteChunk(targetRoute);
+        preloadPrimaryRouteForRole(role, resolvedStaffPerms, targetRoute);
         window.location.hash = targetRoute;
       } else if (role === 'patient') {
         setCachedAuthSnapshot({
@@ -522,7 +528,7 @@ export function LoginPage() {
           blocked: false,
           verifiedAt: Date.now(),
         });
-        preloadRouteChunk('espace-patient');
+        preloadPrimaryRouteForRole('patient', [], 'espace-patient');
         try {
           const patientMeta = parsePatientProfileAuthMeta(profile);
           if (patientMeta?.patientId) {
@@ -593,7 +599,10 @@ export function LoginPage() {
             </div>
             <Button
               type="button"
+              onMouseEnter={() => preloadRouteChunk(existingSessionBanner.targetHash)}
+              onTouchStart={() => preloadRouteChunk(existingSessionBanner.targetHash)}
               onClick={() => {
+                preloadRouteChunk(existingSessionBanner.targetHash);
                 window.location.hash = existingSessionBanner.targetHash;
               }}
               className="w-full h-11 text-sm font-bold bg-slate-900 hover:bg-slate-800 text-white rounded-xl gap-2 active:scale-[0.99]"

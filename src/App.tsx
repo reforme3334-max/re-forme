@@ -1,17 +1,21 @@
 import React, { useState, useEffect, Suspense, lazy } from 'react';
-import { Layout } from './components/layout/Layout';
 import { ProtectedRoute } from './components/auth/ProtectedRoute';
+import { getCachedAuthSnapshot } from './lib/queryCache';
+import {
+  loadLayout,
+  loadDashboard,
+  loadAgenda,
+  loadPatients,
+  loadPatientDetail,
+  loadPatientPortal,
+  loadClubPortal,
+  loadLoginPage,
+  loadSettings,
+  loadFinance,
+  scheduleRoleBasedPreload,
+} from './lib/routePreloader';
 
-const loadDashboard = () => import('./pages/Dashboard');
-const loadAgenda = () => import('./pages/Agenda');
-const loadPatients = () => import('./pages/Patients');
-const loadPatientDetail = () => import('./pages/PatientDetail');
-const loadPatientPortal = () => import('./pages/PatientPortal');
-const loadClubPortal = () => import('./pages/ClubPortal');
-const loadLoginPage = () => import('./pages/LoginPage');
-const loadSettings = () => import('./pages/Settings');
-const loadFinance = () => import('./pages/Finance');
-
+const Layout = lazy(() => loadLayout().then((m) => ({ default: m.Layout })));
 const Dashboard = lazy(() => loadDashboard().then((m) => ({ default: m.Dashboard })));
 const Agenda = lazy(() => loadAgenda().then((m) => ({ default: m.Agenda })));
 const Patients = lazy(() => loadPatients().then((m) => ({ default: m.Patients })));
@@ -21,64 +25,6 @@ const ClubPortal = lazy(() => loadClubPortal().then((m) => ({ default: m.ClubPor
 const LoginPage = lazy(() => loadLoginPage().then((m) => ({ default: m.LoginPage })));
 const Settings = lazy(() => loadSettings().then((m) => ({ default: m.Settings })));
 const Finance = lazy(() => loadFinance().then((m) => ({ default: m.Finance })));
-
-const preloadedRoutes = new Set<string>();
-let idlePreloadScheduled = false;
-
-export function preloadRouteChunk(routeOrHref: string): void {
-  const route = routeOrHref.replace(/^#/, '').split('?')[0];
-  if (!route || preloadedRoutes.has(route)) return;
-  preloadedRoutes.add(route);
-
-  switch (route) {
-    case 'dashboard':
-      void loadDashboard().catch(() => preloadedRoutes.delete(route));
-      break;
-    case 'agenda':
-      void loadAgenda().catch(() => preloadedRoutes.delete(route));
-      break;
-    case 'patients':
-      void loadPatients().catch(() => preloadedRoutes.delete(route));
-      break;
-    case 'patient-detail':
-      void loadPatientDetail().catch(() => preloadedRoutes.delete(route));
-      break;
-    case 'finance':
-      void loadFinance().catch(() => preloadedRoutes.delete(route));
-      break;
-    case 'settings':
-      void loadSettings().catch(() => preloadedRoutes.delete(route));
-      break;
-    case 'espace-patient':
-      void loadPatientPortal().catch(() => preloadedRoutes.delete(route));
-      break;
-    case 'espace-club':
-      void loadClubPortal().catch(() => preloadedRoutes.delete(route));
-      break;
-    case 'login':
-      void loadLoginPage().catch(() => preloadedRoutes.delete(route));
-      break;
-    default:
-      break;
-  }
-}
-
-function scheduleStaffChunksPreload(): void {
-  if (idlePreloadScheduled || typeof window === 'undefined') return;
-  idlePreloadScheduled = true;
-
-  const run = () => {
-    ['dashboard', 'agenda', 'patients', 'finance', 'settings', 'patient-detail'].forEach((r, idx) => {
-      setTimeout(() => preloadRouteChunk(r), idx * 120);
-    });
-  };
-
-  if ('requestIdleCallback' in window) {
-    (window as any).requestIdleCallback(run, { timeout: 1500 });
-  } else {
-    setTimeout(run, 600);
-  }
-}
 import { AppointmentNotificationsProvider } from './contexts/AppointmentNotificationsContext';
 import { supabase, clearStoredAuthSession } from './lib/supabaseClient';
 import {
@@ -124,13 +70,11 @@ export default function App() {
   });
 
   useEffect(() => {
-    if (
-      currentRoute !== 'login' &&
-      currentRoute !== 'espace-patient' &&
-      currentRoute !== 'espace-club'
-    ) {
-      scheduleStaffChunksPreload();
-    }
+    if (currentRoute === 'login') return;
+    const snap = getCachedAuthSnapshot();
+    if (!snap || snap.blocked || !snap.role) return;
+    const effectiveRole = isPrimaryAdminEmail(snap.email) ? 'admin' : snap.role;
+    scheduleRoleBasedPreload(effectiveRole, snap.permissions, currentRoute);
   }, [currentRoute]);
 
   useEffect(() => {
@@ -475,7 +419,7 @@ export default function App() {
   }
 
   return (
-    <AppointmentNotificationsProvider>
+    <>
       <Suspense fallback={pageFallback}>
         {currentRoute === 'espace-patient' ? (
           <ProtectedRoute allowedRoles={['patient', 'admin', 'therapeute', 'secretaire']}>
@@ -486,12 +430,14 @@ export default function App() {
             <ClubPortal />
           </ProtectedRoute>
         ) : (
-          <Layout>
-            {renderContent()}
-          </Layout>
+          <AppointmentNotificationsProvider>
+            <Layout>
+              {renderContent()}
+            </Layout>
+          </AppointmentNotificationsProvider>
         )}
       </Suspense>
       <OfflineIndicator />
-    </AppointmentNotificationsProvider>
+    </>
   );
 }

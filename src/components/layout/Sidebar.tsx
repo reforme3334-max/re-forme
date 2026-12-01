@@ -5,7 +5,7 @@ import { supabase, clearStoredAuthSession } from '../../lib/supabaseClient';
 import { useAppointmentNotifications } from '../../contexts/AppointmentNotificationsContext';
 import { isPrimaryAdminEmail, parseCollaboratorProfile, resolveOrBindCollaboratorSession } from '../../lib/teamUtils';
 import { cachedFetch, clearQueryCache, getCachedAuthSnapshot } from '../../lib/queryCache';
-import { preloadRouteChunk } from '../../App';
+import { preloadRouteChunk, resetPreloadSchedule } from '../../lib/routePreloader';
 
 interface SidebarProps {
   onClose: () => void;
@@ -70,6 +70,7 @@ export function Sidebar({ onClose }: SidebarProps) {
 
   const handleLogout = async () => {
     clearQueryCache();
+    resetPreloadSchedule();
     try {
       sessionStorage.removeItem('reforme_portal_patient_phone');
     } catch {}
