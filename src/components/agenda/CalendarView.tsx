@@ -457,9 +457,15 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     e.preventDefault();
     setErrorMsg(null);
 
+    if (!selectedDate || isNaN(selectedDate.getTime())) {
+      setErrorMsg('Veuillez sélectionner une date valide.');
+      return;
+    }
+
+    const formattedSelectedDate = format(selectedDate, 'yyyy-MM-dd');
     const parsedAppt = appointmentFormSchema.safeParse({
       patientId: selectedPatient,
-      date: selectedDate,
+      date: formattedSelectedDate,
       time: newAppointmentTime,
       motif: newAppointmentMotif,
     });
@@ -473,7 +479,7 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
     await ensureMotifExists(newAppointmentMotif);
 
     // Combine selectedDate and newAppointmentTime in Morocco clinic time
-    const isoDateHeure = toClinicIsoString(selectedDate, newAppointmentTime);
+    const isoDateHeure = toClinicIsoString(formattedSelectedDate, newAppointmentTime);
 
     // Ensure the selected therapist still exists in DB to prevent foreign key violation
     const validTherapistIds = therapists.map(t => t.id);

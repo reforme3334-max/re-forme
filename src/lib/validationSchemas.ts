@@ -286,7 +286,19 @@ export const painLogInputSchema = z.object({
 
 export const appointmentFormSchema = z.object({
   patientId: z.string().trim().min(1, 'Veuillez sélectionner un patient.'),
-  date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date invalide.'),
+  date: z.preprocess(
+    (val) => {
+      if (val instanceof Date) {
+        if (isNaN(val.getTime())) return '';
+        const y = val.getFullYear();
+        const m = String(val.getMonth() + 1).padStart(2, '0');
+        const d = String(val.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+      }
+      return typeof val === 'string' ? val.trim() : '';
+    },
+    z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Veuillez sélectionner une date valide.')
+  ),
   time: z.string().trim().regex(/^\d{2}:\d{2}(:\d{2})?$/, 'Heure invalide.'),
   motif: z.string().trim().max(250, 'Motif trop long.').optional().default('Séance de suivi'),
 });
