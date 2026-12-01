@@ -75,7 +75,8 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
     loading: boolean;
     configured: boolean;
     hasPublicKey: boolean;
-  }>({ loading: true, configured: false, hasPublicKey: false });
+    apiReachable: boolean;
+  }>({ loading: true, configured: false, hasPublicKey: false, apiReachable: true });
 
   const [selectedPatientId, setSelectedPatientId] = useState<string>('');
   const [title, setTitle] = useState<string>('Test Notification ReForme Center');
@@ -109,6 +110,7 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
       loading: false,
       configured: info.serverConfigured,
       hasPublicKey: Boolean(info.publicKey),
+      apiReachable: info.apiReachable,
     });
     setStaffSubCount(staffInfo.subscriptionCount);
   };
@@ -260,7 +262,8 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
         );
       } else if (!res.serverSynced) {
         setBindFeedback(
-          "Permission accordée, mais l'abonnement serveur n'a pas pu être enregistré (vérifiez la clé VAPID ou le Service Worker)."
+          res.error ||
+            "Permission accordée, mais l'abonnement serveur n'a pas pu être enregistré (vérifiez la clé VAPID ou le Service Worker)."
         );
       } else {
         setBindFeedback('Cet appareil est maintenant abonné ! Vous pouvez envoyer un test.');
@@ -345,6 +348,8 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold border ${
                   vapidStatus.loading
                     ? 'bg-slate-50 text-slate-500 border-slate-200'
+                    : !vapidStatus.apiReachable
+                    ? 'bg-rose-50 text-rose-700 border-rose-200'
                     : vapidStatus.configured
                     ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                     : 'bg-amber-50 text-amber-800 border-amber-200'
@@ -353,6 +358,8 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
                 <Wifi className="h-3.5 w-3.5" />
                 {vapidStatus.loading
                   ? 'Vérification...'
+                  : !vapidStatus.apiReachable
+                  ? 'API Push indisponible (404)'
                   : vapidStatus.configured
                   ? 'VAPID Serveur Actif'
                   : 'Clés VAPID manquantes'}
@@ -587,7 +594,7 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={staffPushBusy}
+                  disabled={staffPushBusy || !vapidStatus.apiReachable || !vapidStatus.configured}
                   onClick={() => handleEnableAndTestStaffPush(false)}
                   className="h-8 px-2.5 text-xs font-bold bg-white border-indigo-200 text-indigo-800 hover:bg-indigo-100 rounded-lg"
                 >
@@ -605,6 +612,13 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
                 </Button>
               </div>
             </div>
+            {!vapidStatus.loading && (!vapidStatus.apiReachable || !vapidStatus.configured) && (
+              <p className="text-[11px] font-medium text-amber-800 bg-amber-50/90 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                {!vapidStatus.apiReachable
+                  ? "L'API serveur /api/push ne répond pas (404) sur cet hébergement. Déployez les routes /api ou exécutez l'application via server.ts."
+                  : 'Configurez les variables VAPID_PUBLIC_KEY et VAPID_PRIVATE_KEY côté serveur (Vercel / .env) pour activer les notifications push.'}
+              </p>
+            )}
             {staffPushFeedback && (
               <p className="text-xs font-medium text-indigo-900 bg-white/80 border border-indigo-200 rounded-lg px-2.5 py-1.5">
                 {staffPushFeedback}

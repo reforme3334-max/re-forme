@@ -177,25 +177,41 @@ async function getActivePushSubscription(
 export async function getVapidPublicKey(): Promise<{
   publicKey: string | null;
   serverConfigured: boolean;
+  apiReachable: boolean;
 }> {
   const envKey = (import.meta.env.VITE_VAPID_PUBLIC_KEY || '').trim();
   try {
-    const res = await fetch('/api/push/vapid-public-key');
-    if (res.ok) {
+    const res = await fetch('/api/push/vapid-public-key', {
+      headers: { Accept: 'application/json' },
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (res.ok && contentType.includes('application/json')) {
       const data = await res.json();
       const serverKey = typeof data?.publicKey === 'string' ? data.publicKey.trim() : '';
       return {
         publicKey: serverKey || envKey || null,
         serverConfigured: Boolean(data?.configured),
+        apiReachable: true,
       };
     }
   } catch {
-    // Offline or static preview
+    // Offline or server unreachable
   }
   return {
     publicKey: envKey || null,
     serverConfigured: false,
+    apiReachable: false,
   };
+}
+
+function formatPushHttpError(res: Response, parsedData: any): string {
+  if (res.status === 404) {
+    return 'Service Push (/api/push) introuvable (404). Vérifiez que le serveur backend ou les fonctions API sont bien démarrés.';
+  }
+  if (parsedData?.error && typeof parsedData.error === 'string') {
+    return parsedData.error;
+  }
+  return `Erreur HTTP ${res.status}`;
 }
 
 async function persistSubscriptionToServer(
@@ -223,7 +239,7 @@ async function persistSubscriptionToServer(
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
-      const errMsg = data?.error || `Erreur HTTP ${res.status}`;
+      const errMsg = formatPushHttpError(res, data);
       console.warn('Patient push sync warning:', errMsg);
       return { ok: false, error: errMsg };
     }
@@ -273,12 +289,27 @@ export async function ensurePushSubscription(patientId?: string): Promise<{
       const vapidInfo = await getVapidPublicKey();
       serverConfigured = vapidInfo.serverConfigured;
 
-      let subscription: PushSubscription | null = null;
-      if (vapidInfo.publicKey) {
-        subscription = await getActivePushSubscription(registration, vapidInfo.publicKey);
-      } else {
-        subscription = await registration.pushManager.getSubscription();
+      if (!vapidInfo.apiReachable) {
+        return {
+          permission,
+          subscribed: false,
+          serverSynced: false,
+          serverConfigured: false,
+          error: 'Service Push (/api/push) inaccessible (404). Vérifiez le déploiement serveur.',
+        };
       }
+
+      if (!vapidInfo.publicKey || !vapidInfo.serverConfigured) {
+        return {
+          permission,
+          subscribed: false,
+          serverSynced: false,
+          serverConfigured: false,
+          error: 'Les clés VAPID (VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY) ne sont pas configurées sur le serveur.',
+        };
+      }
+
+      const subscription = await getActivePushSubscription(registration, vapidInfo.publicKey);
 
       if (subscription) {
         subscribed = true;
@@ -398,9 +429,29 @@ export async function ensureStaffPushSubscription(): Promise<{
       const vapidInfo = await getVapidPublicKey();
       serverConfigured = vapidInfo.serverConfigured;
 
-      const subscription = vapidInfo.publicKey
-        ? await getActivePushSubscription(registration, vapidInfo.publicKey)
-        : await registration.pushManager.getSubscription();
+      if (!vapidInfo.apiReachable) {
+        return {
+          permission,
+          subscribed: false,
+          serverSynced: false,
+          serverConfigured: false,
+          subscriptionCount: 0,
+          error: 'Service Push (/api/push) inaccessible (404). Vérifiez le déploiement serveur.',
+        };
+      }
+
+      if (!vapidInfo.publicKey || !vapidInfo.serverConfigured) {
+        return {
+          permission,
+          subscribed: false,
+          serverSynced: false,
+          serverConfigured: false,
+          subscriptionCount: 0,
+          error: 'Les clés VAPID (VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY) ne sont pas configurées sur le serveur.',
+        };
+      }
+
+      const subscription = await getActivePushSubscription(registration, vapidInfo.publicKey);
 
       if (subscription) {
         subscribed = true;
@@ -421,7 +472,7 @@ export async function ensureStaffPushSubscription(): Promise<{
             serverSynced = true;
             subscriptionCount = Number(data?.subscriptionCount || 1);
           } else {
-            error = data?.error || `Erreur HTTP ${res.status}`;
+            error = formatPushHttpError(res, data);
           }
         } else {
           error = 'Session non authentifiée.';
@@ -507,7 +558,7 @@ export async function notifyStaffViaPush(params: {
         sent: 0,
         failed: 0,
         pruned: 0,
-        error: data?.error || `Erreur HTTP ${res.status}`,
+        error: formatPushHttpError(res, data),
       };
     }
 
@@ -628,7 +679,7 @@ export async function sendServerTestPush(params: {
         sent: 0,
         failed: 0,
         pruned: 0,
-        error: data?.error || `Erreur HTTP ${response.status}`,
+        error: formatPushHttpError(response, data),
       };
     }
 
