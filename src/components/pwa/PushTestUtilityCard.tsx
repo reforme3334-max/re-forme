@@ -268,7 +268,11 @@ export function PushTestUtilityCard({ patients, onRefreshData }: PushTestUtility
       } else if (!res.serverSynced) {
         setBindFeedback(
           res.error ||
-            "Permission accordée, mais l'abonnement serveur n'a pas pu être enregistré (vérifiez la clé VAPID ou le Service Worker)."
+            (!res.apiReachable
+              ? 'Permission accordée en mode navigateur local (le serveur /api/push n’est pas actif sur cet hébergement statique).'
+              : !res.serverConfigured
+              ? 'Permission accordée, mais les clés VAPID serveur ne sont pas encore configurées.'
+              : "Permission accordée, mais l'abonnement serveur n'a pas pu être enregistré.")
         );
       } else {
         setBindFeedback('Cet appareil est maintenant abonné ! Vous pouvez envoyer un test.');

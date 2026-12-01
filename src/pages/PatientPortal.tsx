@@ -1070,7 +1070,8 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
     try {
       const res = await ensurePushSubscription(patient?.id);
       setBrowserNotifPermission(res.permission);
-      setPushServerSynced(Boolean(res.serverSynced));
+      const activeOk = Boolean(res.serverSynced || (res.permission === 'granted' && (!res.apiReachable || !res.serverConfigured)));
+      setPushServerSynced(activeOk);
 
       if (res.permission === 'granted' && res.serverSynced) {
         triggerBrowserNotificationIfAllowed(
@@ -1078,12 +1079,16 @@ const handleUpdateProfile = async (e: React.FormEvent) => {
           'Vous recevrez vos rappels de rendez-vous et EVA même lorsque l’application est fermée.',
           `welcome_${patient.id}_${todayStr}`
         );
+      } else if (res.permission === 'granted' && (!res.apiReachable || !res.serverConfigured)) {
+        triggerBrowserNotificationIfAllowed(
+          'ReForme Center — Notifications activées',
+          'Vous recevrez vos rappels de rendez-vous et messages du cabinet dans votre navigateur.',
+          `welcome_local_${patient.id}_${todayStr}`
+        );
       } else if (res.permission === 'denied') {
         setPushFeedback('Les notifications sont bloquées dans les paramètres de votre navigateur.');
-      } else if (res.permission === 'granted' && !res.serverSynced) {
-        setPushFeedback(
-          res.error || "Permission accordée, mais la synchronisation serveur a échoué. Réessayez."
-        );
+      } else if (res.permission === 'granted' && !res.serverSynced && res.error) {
+        setPushFeedback(res.error);
       }
     } catch {
       setPushFeedback("Impossible d'activer les notifications sur ce navigateur.");

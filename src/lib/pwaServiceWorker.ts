@@ -304,6 +304,8 @@ export async function ensurePushSubscription(patientId?: string): Promise<{
   subscribed: boolean;
   serverSynced: boolean;
   serverConfigured: boolean;
+  apiReachable: boolean;
+  localActivated: boolean;
   error?: string;
 }> {
   if (typeof window === 'undefined' || !('Notification' in window)) {
@@ -312,6 +314,8 @@ export async function ensurePushSubscription(patientId?: string): Promise<{
       subscribed: false,
       serverSynced: false,
       serverConfigured: false,
+      apiReachable: false,
+      localActivated: false,
     };
   }
 
@@ -325,52 +329,40 @@ export async function ensurePushSubscription(patientId?: string): Promise<{
       subscribed: false,
       serverSynced: false,
       serverConfigured: false,
+      apiReachable: false,
+      localActivated: false,
     };
   }
 
   let subscribed = false;
   let serverSynced = false;
   let serverConfigured = false;
+  let apiReachable = false;
+  let localActivated = true;
   let error: string | undefined;
 
   try {
-    if ('serviceWorker' in navigator && 'PushManager' in window) {
+    const vapidInfo = await getVapidPublicKey();
+    serverConfigured = vapidInfo.serverConfigured;
+    apiReachable = vapidInfo.apiReachable;
+
+    if ('serviceWorker' in navigator) {
       const registration = await navigator.serviceWorker.ready;
-      const vapidInfo = await getVapidPublicKey();
-      serverConfigured = vapidInfo.serverConfigured;
+      localActivated = Boolean(registration);
 
-      if (!vapidInfo.apiReachable) {
-        return {
-          permission,
-          subscribed: false,
-          serverSynced: false,
-          serverConfigured: false,
-          error: 'Service Push (/api/push) inaccessible (404). Vérifiez le déploiement serveur.',
-        };
-      }
+      if (apiReachable && vapidInfo.publicKey && serverConfigured && 'PushManager' in window) {
+        const subscription = await getActivePushSubscription(registration, vapidInfo.publicKey);
+        if (subscription) {
+          subscribed = true;
+          try {
+            localStorage.setItem('reforme_push_subscription', JSON.stringify(subscription.toJSON()));
+          } catch {}
 
-      if (!vapidInfo.publicKey || !vapidInfo.serverConfigured) {
-        return {
-          permission,
-          subscribed: false,
-          serverSynced: false,
-          serverConfigured: false,
-          error: 'Les clés VAPID (VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY) ne sont pas configurées sur le serveur.',
-        };
-      }
-
-      const subscription = await getActivePushSubscription(registration, vapidInfo.publicKey);
-
-      if (subscription) {
-        subscribed = true;
-        try {
-          localStorage.setItem('reforme_push_subscription', JSON.stringify(subscription.toJSON()));
-        } catch {}
-
-        if (patientId) {
-          const syncRes = await persistSubscriptionToServer(patientId, subscription);
-          serverSynced = syncRes.ok;
-          if (!syncRes.ok) error = syncRes.error;
+          if (patientId) {
+            const syncRes = await persistSubscriptionToServer(patientId, subscription);
+            serverSynced = syncRes.ok;
+            if (!syncRes.ok) error = syncRes.error;
+          }
         }
       }
     }
@@ -384,6 +376,8 @@ export async function ensurePushSubscription(patientId?: string): Promise<{
     subscribed,
     serverSynced,
     serverConfigured,
+    apiReachable,
+    localActivated,
     error,
   };
 }
@@ -444,6 +438,8 @@ export async function ensureStaffPushSubscription(): Promise<{
   subscribed: boolean;
   serverSynced: boolean;
   serverConfigured: boolean;
+  apiReachable: boolean;
+  localActivated: boolean;
   subscriptionCount: number;
   error?: string;
 }> {
@@ -453,6 +449,8 @@ export async function ensureStaffPushSubscription(): Promise<{
       subscribed: false,
       serverSynced: false,
       serverConfigured: false,
+      apiReachable: false,
+      localActivated: false,
       subscriptionCount: 0,
     };
   }
@@ -467,6 +465,8 @@ export async function ensureStaffPushSubscription(): Promise<{
       subscribed: false,
       serverSynced: false,
       serverConfigured: false,
+      apiReachable: false,
+      localActivated: false,
       subscriptionCount: 0,
     };
   }
@@ -474,62 +474,46 @@ export async function ensureStaffPushSubscription(): Promise<{
   let subscribed = false;
   let serverSynced = false;
   let serverConfigured = false;
+  let apiReachable = false;
+  let localActivated = true;
   let subscriptionCount = 0;
   let error: string | undefined;
 
   try {
-    if ('serviceWorker' in navigator && 'PushManager' in window) {
+    const vapidInfo = await getVapidPublicKey();
+    serverConfigured = vapidInfo.serverConfigured;
+    apiReachable = vapidInfo.apiReachable;
+
+    if ('serviceWorker' in navigator) {
       const registration = await navigator.serviceWorker.ready;
-      const vapidInfo = await getVapidPublicKey();
-      serverConfigured = vapidInfo.serverConfigured;
+      localActivated = Boolean(registration);
 
-      if (!vapidInfo.apiReachable) {
-        return {
-          permission,
-          subscribed: false,
-          serverSynced: false,
-          serverConfigured: false,
-          subscriptionCount: 0,
-          error: 'Service Push (/api/push) inaccessible (404). Vérifiez le déploiement serveur.',
-        };
-      }
-
-      if (!vapidInfo.publicKey || !vapidInfo.serverConfigured) {
-        return {
-          permission,
-          subscribed: false,
-          serverSynced: false,
-          serverConfigured: false,
-          subscriptionCount: 0,
-          error: 'Les clés VAPID (VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY) ne sont pas configurées sur le serveur.',
-        };
-      }
-
-      const subscription = await getActivePushSubscription(registration, vapidInfo.publicKey);
-
-      if (subscription) {
-        subscribed = true;
-        const {
-          data: { session },
-        } = await supabase.auth.getSession();
-        if (session?.access_token) {
-          const res = await fetch('/api/push/staff/subscribe', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${session.access_token}`,
-            },
-            body: JSON.stringify({ subscription: subscription.toJSON() }),
-          });
-          const data = await res.json().catch(() => ({}));
-          if (res.ok) {
-            serverSynced = true;
-            subscriptionCount = Number(data?.subscriptionCount || 1);
+      if (apiReachable && vapidInfo.publicKey && serverConfigured && 'PushManager' in window) {
+        const subscription = await getActivePushSubscription(registration, vapidInfo.publicKey);
+        if (subscription) {
+          subscribed = true;
+          const {
+            data: { session },
+          } = await supabase.auth.getSession();
+          if (session?.access_token) {
+            const res = await fetch('/api/push/staff/subscribe', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${session.access_token}`,
+              },
+              body: JSON.stringify({ subscription: subscription.toJSON() }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok) {
+              serverSynced = true;
+              subscriptionCount = Number(data?.subscriptionCount || 1);
+            } else {
+              error = formatPushHttpError(res, data);
+            }
           } else {
-            error = formatPushHttpError(res, data);
+            error = 'Session non authentifiée.';
           }
-        } else {
-          error = 'Session non authentifiée.';
         }
       }
     }
@@ -543,6 +527,8 @@ export async function ensureStaffPushSubscription(): Promise<{
     subscribed,
     serverSynced,
     serverConfigured,
+    apiReachable,
+    localActivated,
     subscriptionCount,
     error,
   };

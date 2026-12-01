@@ -24,6 +24,7 @@ import { parseClinicDate, formatUtcToMoroccoTime } from '../../lib/timeUtils';
 import {
   ensureStaffPushSubscription,
   getStaffPushStatus,
+  getVapidPublicKey,
   getPushSubscriptionDiagnostics,
   showServiceWorkerNotification,
 } from '../../lib/pwaServiceWorker';
@@ -51,6 +52,7 @@ export function NotificationCenter() {
 
   const [staffPushDiag, setStaffPushDiag] = useState(() => getPushSubscriptionDiagnostics());
   const [staffPushSynced, setStaffPushSynced] = useState(false);
+  const [staffPushMode, setStaffPushMode] = useState<'server' | 'local' | null>(null);
   const [staffPushActivating, setStaffPushActivating] = useState(false);
   const [staffPushNotice, setStaffPushNotice] = useState<string | null>(null);
 
@@ -60,8 +62,14 @@ export function NotificationCenter() {
     const diag = getPushSubscriptionDiagnostics();
     setStaffPushDiag(diag);
     if (diag.permission === 'granted') {
-      void getStaffPushStatus().then((st) => {
-        if (st.subscriptionCount > 0) setStaffPushSynced(true);
+      void Promise.all([getVapidPublicKey(), getStaffPushStatus()]).then(([vapid, st]) => {
+        if (st.subscriptionCount > 0) {
+          setStaffPushSynced(true);
+          setStaffPushMode('server');
+        } else if (!vapid.apiReachable || !vapid.serverConfigured) {
+          setStaffPushSynced(true);
+          setStaffPushMode('local');
+        }
       });
     }
   }, [isOpen]);
@@ -74,10 +82,20 @@ export function NotificationCenter() {
       setStaffPushDiag(getPushSubscriptionDiagnostics());
       if (res.permission === 'granted' && res.serverSynced) {
         setStaffPushSynced(true);
+        setStaffPushMode('server');
         void showServiceWorkerNotification(
           'ReForme Center — Alertes cabinet activées',
           'Vous recevrez les nouvelles demandes RDV et alertes EVA même app fermée.',
           `staff-welcome-${Date.now()}`,
+          '/#agenda'
+        );
+      } else if (res.permission === 'granted' && (!res.apiReachable || !res.serverConfigured)) {
+        setStaffPushSynced(true);
+        setStaffPushMode('local');
+        void showServiceWorkerNotification(
+          'ReForme Center — Notifications navigateur activées',
+          'Les alertes RDV et EVA apparaîtront en direct sur cet appareil.',
+          `staff-local-welcome-${Date.now()}`,
           '/#agenda'
         );
       } else if (res.permission === 'denied') {
@@ -237,16 +255,22 @@ export function NotificationCenter() {
                 <div className="min-w-0">
                   <p className="font-bold truncate">
                     {staffPushDiag.permission === 'granted' && staffPushSynced
-                      ? 'Alertes Push actives (même app fermée)'
+                      ? staffPushMode === 'local'
+                        ? 'Notifications navigateur actives'
+                        : 'Alertes Push actives (même app fermée)'
                       : staffPushDiag.permission === 'denied'
                       ? 'Notifications bloquées par le navigateur'
-                      : 'Alertes Push (même app fermée)'}
+                      : 'Alertes notifications cabinet'}
                   </p>
                   {staffPushNotice ? (
                     <p className="text-[11px] text-rose-600">{staffPushNotice}</p>
                   ) : staffPushDiag.permission === 'denied' ? (
                     <p className="text-[11px] opacity-85">
                       Autorisez les notifications dans les réglages du site pour recevoir les demandes hors app.
+                    </p>
+                  ) : staffPushDiag.permission === 'granted' && staffPushSynced && staffPushMode === 'local' ? (
+                    <p className="text-[11px] text-emerald-700">
+                      Alertes RDV & EVA actives en direct sur cet appareil.
                     </p>
                   ) : !(staffPushDiag.permission === 'granted' && staffPushSynced) ? (
                     <p className="text-[11px] text-indigo-700">
