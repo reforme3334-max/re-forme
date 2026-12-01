@@ -317,7 +317,7 @@ export function CalendarView({ onSelectPatient }: { onSelectPatient?: (id: strin
 
     const { data: appData, error: appError } = await supabase
       .from('appointments')
-      .select('id, patient_id, treatment_id, therapist_id, date_heure, duree, statut, notes_seance, created_at')
+      .select('id, patient_id, therapist_id, date_heure, duree, statut, notes_seance, created_at')
       .gte('date_heure', startRange)
       .lte('date_heure', endRange);
     

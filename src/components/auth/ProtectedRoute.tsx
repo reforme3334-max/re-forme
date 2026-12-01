@@ -40,22 +40,22 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
   };
 
   useEffect(() => {
-    let mounted = true;
-    checkAuth(false, mounted);
+    const mountState = { current: true };
+    checkAuth(false, mountState);
 
     const handleWindowFocus = () => {
-      if (mounted && shouldRunFocusRefetch('auth_guard:focus', 30_000)) {
-        checkAuth(true, mounted);
+      if (mountState.current && shouldRunFocusRefetch('auth_guard:focus', 30_000)) {
+        checkAuth(true, mountState);
       }
     };
 
     const handleTeamUpdated = () => {
       revalidateCacheTag('auth_guard');
-      if (mounted) checkAuth(true, mounted, true);
+      if (mountState.current) checkAuth(true, mountState, true);
     };
 
     const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
-      if (!mounted) return;
+      if (!mountState.current) return;
       if (window.location.hash.includes('type=recovery') || event === 'PASSWORD_RECOVERY') {
         return;
       }
@@ -67,7 +67,7 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
         revalidateCacheTag('auth_guard');
         // Defer out of GoTrue's synchronous subscriber notification loop
         setTimeout(() => {
-          if (mounted) checkAuth(true, mounted, true);
+          if (mountState.current) checkAuth(true, mountState, true);
         }, 0);
       }
     });
@@ -76,7 +76,7 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
     window.addEventListener('reforme-team-updated', handleTeamUpdated);
 
     return () => {
-      mounted = false;
+      mountState.current = false;
       authListener.subscription.unsubscribe();
       window.removeEventListener('focus', handleWindowFocus);
       window.removeEventListener('reforme-team-updated', handleTeamUpdated);
@@ -96,13 +96,17 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
     window.location.hash = 'login';
   };
 
-  const checkAuth = async (silent = false, isMounted = true, forceRefresh = false) => {
+  const checkAuth = async (
+    silent = false,
+    mountState: { current: boolean } = { current: true },
+    forceRefresh = false
+  ) => {
     if (window.location.hash.includes('type=recovery')) {
-      if (!silent && isMounted) setLoading(false);
+      if (!silent && mountState.current) setLoading(false);
       return;
     }
 
-    if (!silent && !authorizedRef.current && isMounted) {
+    if (!silent && !authorizedRef.current && mountState.current) {
       setLoading(true);
     }
 
@@ -112,7 +116,7 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
         error: sessionError,
       } = await supabase.auth.getSession();
 
-      if (!isMounted) return;
+      if (!mountState.current) return;
 
       if (sessionError || !session) {
         if (sessionError) {
@@ -174,8 +178,9 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
 
         const isClubAccount = isClubEmail || isClubProfile(profile);
 
-        // Preserve active session on transient network blips
+        // Do not keep transient errors cached across retries
         if (profile?.__transientError) {
+          revalidateCacheTag('auth_guard');
           if (authorizedRef.current || isPrimaryAdminEmail(sessionEmail)) {
             updateAuthorized(true);
             return;
@@ -286,14 +291,14 @@ export function ProtectedRoute({ children, allowedRoles, allowedPermissions }: P
       }
     } catch (error) {
       console.warn('Avertissement lors de la vérification des droits:', error);
-      if (isMounted) {
+      if (mountState.current) {
         updateAuthorized(false);
         if (!silent) {
           window.location.hash = 'login';
         }
       }
     } finally {
-      if (!silent && isMounted) {
+      if (!silent && mountState.current) {
         setLoading(false);
       }
     }

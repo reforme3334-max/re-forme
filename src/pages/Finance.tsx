@@ -189,7 +189,7 @@ export function Finance() {
               ascending: false,
             }
           ),
-          fetchAllRows('expenses', 'id, amount, category, description, date, created_at', { column: 'date', ascending: false }),
+          fetchAllRows('expenses', 'id, amount, category, description, date', { column: 'date', ascending: false }),
           fetchAllRows('patients', 'id, nom, prenom, telephone, atcd'),
           fetchAllRows('appointments', 'id, patient_id, statut, date_heure'),
           fetchDocumentTemplates(supabase),
@@ -576,7 +576,7 @@ export function Finance() {
           date: parsedExpense.data.date,
         },
       ])
-      .select('id, amount, category, description, date, created_at');
+      .select('id, amount, category, description, date');
 
     if (!error && data) {
       setExpenses([{ ...data[0], amount: roundMoney(data[0].amount) }, ...expenses]);

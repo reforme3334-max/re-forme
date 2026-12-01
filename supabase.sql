@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS profiles (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW())
 );
 
+ALTER TABLE profiles ADD COLUMN IF NOT EXISTS email VARCHAR(255);
+
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'appointment_status') THEN
@@ -98,6 +100,9 @@ CREATE TABLE IF NOT EXISTS appointments (
     notes_seance TEXT,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW())
 );
+
+ALTER TABLE appointments ADD COLUMN IF NOT EXISTS treatment_id UUID REFERENCES treatments(id) ON DELETE SET NULL;
+ALTER TABLE appointments ADD COLUMN IF NOT EXISTS therapist_id UUID REFERENCES therapists(id) ON DELETE SET NULL;
 
 DO $$
 BEGIN
@@ -127,6 +132,8 @@ CREATE TABLE IF NOT EXISTS expenses (
     date DATE NOT NULL DEFAULT CURRENT_DATE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW())
 );
+
+ALTER TABLE expenses ADD COLUMN IF NOT EXISTS created_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW());
 
 CREATE TABLE IF NOT EXISTS seance_motifs (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),

@@ -382,7 +382,7 @@ export async function blockCollaboratorEmail(
 
   const { data: allStaffProfiles, error: fetchError } = await supabaseClient
     .from('profiles')
-    .select('id, role, permissions, email, created_at')
+    .select('id, role, permissions, created_at')
     .neq('role', 'patient')
     .order('created_at', { ascending: true });
 
@@ -871,7 +871,7 @@ export async function ensureStaffAuthAccountForRecovery(
 
   if (!isAuthorizedStaff) {
     const [{ data: staffProfiles }, { data: therapists }] = await Promise.all([
-      supabaseClient.from('profiles').select('id, role, permissions, email, created_at').neq('role', 'patient'),
+      supabaseClient.from('profiles').select('id, role, permissions, created_at').neq('role', 'patient'),
       supabaseClient.from('therapists').select('email'),
     ]);
 
@@ -958,7 +958,7 @@ export async function resolveOrBindCollaboratorSession(
 
   const { data: existingProfile, error: existingErr } = await supabaseClient
     .from('profiles')
-    .select('id, role, permissions, email, created_at')
+    .select('id, role, permissions, created_at')
     .eq('id', authUser.id)
     .maybeSingle();
 
@@ -1064,7 +1064,7 @@ export async function resolveOrBindCollaboratorSession(
     const { data: upsertedAdmin, error: adminUpsertErr } = await supabaseClient
       .from('profiles')
       .upsert([adminRow])
-      .select('id, role, permissions, email, created_at')
+      .select('id, role, permissions, created_at')
       .maybeSingle();
 
     if (!adminUpsertErr) {
@@ -1077,7 +1077,7 @@ export async function resolveOrBindCollaboratorSession(
   // Check 2: Pre-authorized collaborator in `__pending_collab` registry
   const { data: adminRows } = await supabaseClient
     .from('profiles')
-    .select('id, role, permissions, email, created_at')
+    .select('id, role, permissions, created_at')
     .eq('role', 'admin');
 
   const pendingList = extractPendingCollaborators(adminRows || []);
@@ -1104,7 +1104,7 @@ export async function resolveOrBindCollaboratorSession(
     const { data: upserted, error: upsertErr } = await supabaseClient
       .from('profiles')
       .upsert([newRow])
-      .select('id, role, permissions, email, created_at')
+      .select('id, role, permissions, created_at')
       .maybeSingle();
 
     if (!upsertErr) {
@@ -1143,7 +1143,7 @@ export async function resolveOrBindCollaboratorSession(
     const { data: upsertedTh, error: thUpsertErr } = await supabaseClient
       .from('profiles')
       .upsert([thRow])
-      .select('id, role, permissions, email, created_at')
+      .select('id, role, permissions, created_at')
       .maybeSingle();
 
     if (!thUpsertErr) {

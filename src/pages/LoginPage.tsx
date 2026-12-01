@@ -29,6 +29,7 @@ import {
   resolveClubLoginCandidates,
 } from '../lib/clubPortalUtils';
 import { loginFormSchema, formatZodError } from '../lib/validationSchemas';
+import { clearQueryCache } from '../lib/queryCache';
 
 export function LoginPage() {
   const [email, setEmail] = useState('');
@@ -130,6 +131,7 @@ export function LoginPage() {
   }, []);
 
   const handleDisconnectActiveBanner = async () => {
+    clearQueryCache();
     clearStoredAuthSession();
     await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
     setExistingSessionBanner(null);
@@ -289,7 +291,8 @@ export function LoginPage() {
         }
       }
 
-      // Clear any stale/expired session in storage before initiating fresh sign-in
+      // Clear any stale/expired session & client cache before initiating fresh sign-in
+      clearQueryCache();
       clearStoredAuthSession();
       await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
 

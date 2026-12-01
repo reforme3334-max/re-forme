@@ -186,7 +186,7 @@ export function Settings() {
 
       const [therapistsRes, profilesRes] = await Promise.all([
         supabase.from('therapists').select('id, nom, prenom, specialite, email, tel, created_at').order('nom'),
-        supabase.from('profiles').select('id, role, permissions, email, created_at').neq('role', 'patient').order('created_at', { ascending: false }),
+        supabase.from('profiles').select('id, role, permissions, created_at').neq('role', 'patient').order('created_at', { ascending: false }),
       ]);
 
       const loadedTherapists = therapistsRes.data || [];
@@ -238,7 +238,7 @@ export function Settings() {
     try {
       const { data, error } = await supabase
         .from('profiles')
-        .select('id, role, permissions, email, created_at')
+        .select('id, role, permissions, created_at')
         .neq('role', 'patient')
         .order('created_at', { ascending: false });
 
@@ -545,7 +545,7 @@ export function Settings() {
           .from('profiles')
           .update({ role: newRole, permissions: serializedPerms })
           .eq('id', profile.id)
-          .select('id, role, permissions, email, created_at');
+          .select('id, role, permissions, created_at');
 
         if (error) throw error;
         if (!updated || updated.length === 0) {
@@ -611,7 +611,7 @@ export function Settings() {
           .from('profiles')
           .update({ permissions: serializedPerms })
           .eq('id', profile.id)
-          .select('id, role, permissions, email, created_at');
+          .select('id, role, permissions, created_at');
 
         if (error) throw error;
         if (!updated || updated.length === 0) {
@@ -749,7 +749,7 @@ export function Settings() {
               permissions: serializedPerms,
             })
             .eq('id', collabToEdit.id)
-            .select('id, role, permissions, email, created_at');
+            .select('id, role, permissions, created_at');
 
           if (error) throw error;
           if (!updated || updated.length === 0) {
