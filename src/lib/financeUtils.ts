@@ -314,13 +314,15 @@ export async function fetchAllRows<T = any>(
  * Standardizes extraction of billing date across the entire application.
  * Prioritizes date_facturation (converted to Morocco clinic timezone), then appointment date, then created_at.
  */
-export function getBillDate(b: any): Date {
+export function getBillDate(b: any, appointmentsByIdMap?: Map<string, any>): Date {
   if (!b) return getMoroccoNow();
   if (b.date_facturation) return parseUtcToMoroccoDate(b.date_facturation);
 
-  const apptDate = Array.isArray(b.appointments)
-    ? b.appointments[0]?.date_heure
-    : b.appointments?.date_heure;
+  const apptDate =
+    (b.appointment_id && appointmentsByIdMap?.get(b.appointment_id)?.date_heure) ||
+    (Array.isArray(b.appointments)
+      ? b.appointments[0]?.date_heure
+      : b.appointments?.date_heure);
 
   if (apptDate) return parseClinicDate(apptDate);
   if (b.created_at) return parseUtcToMoroccoDate(b.created_at);

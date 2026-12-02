@@ -8,13 +8,34 @@ const STORAGE_OFFSET_KEY = 'reforme_custom_offset_min'; // décalage supplément
 
 export type ClinicTimeMode = 'GMT+1' | 'GMT+0' | 'SYSTEM' | 'CUSTOM';
 
+let cachedTimeMode: ClinicTimeMode | null = null;
+let cachedCustomOffsetMin: number | null = null;
+let storageListenerAttached = false;
+
+function ensureStorageListener(): void {
+  if (storageListenerAttached || typeof window === 'undefined') return;
+  storageListenerAttached = true;
+  window.addEventListener('storage', (e) => {
+    if (e.key === STORAGE_MODE_KEY || e.key === STORAGE_OFFSET_KEY || e.key === null) {
+      cachedTimeMode = null;
+      cachedCustomOffsetMin = null;
+    }
+  });
+}
+
 export function getClinicTimeMode(): ClinicTimeMode {
+  ensureStorageListener();
+  if (cachedTimeMode !== null) {
+    return cachedTimeMode;
+  }
   try {
     const saved = localStorage.getItem(STORAGE_MODE_KEY) as ClinicTimeMode | null;
     if (saved === 'GMT+1' || saved === 'GMT+0' || saved === 'SYSTEM' || saved === 'CUSTOM') {
+      cachedTimeMode = saved;
       return saved;
     }
   } catch {}
+  cachedTimeMode = 'GMT+1';
   return 'GMT+1';
 }
 
@@ -27,9 +48,13 @@ export function getClinicOffsetMinutes(): number {
       return -new Date().getTimezoneOffset();
     }
     if (mode === 'CUSTOM') {
+      if (cachedCustomOffsetMin !== null) {
+        return cachedCustomOffsetMin;
+      }
       const raw = localStorage.getItem(STORAGE_OFFSET_KEY);
       if (raw !== null && !isNaN(Number(raw))) {
-        return Number(raw);
+        cachedCustomOffsetMin = Number(raw);
+        return cachedCustomOffsetMin;
       }
     }
   } catch {}
@@ -41,8 +66,10 @@ export function getClinicOffsetMinutes(): number {
  */
 export function setClinicTimeMode(mode: ClinicTimeMode, customOffsetMin?: number): void {
   try {
+    cachedTimeMode = mode;
     localStorage.setItem(STORAGE_MODE_KEY, mode);
     if (typeof customOffsetMin === 'number') {
+      cachedCustomOffsetMin = customOffsetMin;
       localStorage.setItem(STORAGE_OFFSET_KEY, String(customOffsetMin));
     }
     window.dispatchEvent(new CustomEvent('reforme-time-updated'));

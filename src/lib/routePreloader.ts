@@ -233,7 +233,9 @@ export function scheduleRoleBasedPreload(
   const secondaryRoutes = authorized.filter(
     (r) => r !== normalizedActive && !preloadedRoutes.has(r)
   );
-  if (secondaryRoutes.length === 0) return;
+  const isStaffUser = authorized.some((r) => STAFF_PAGE_ROUTES.has(r));
+
+  if (secondaryRoutes.length === 0 && !isStaffUser) return;
 
   const scheduleKey = `${role || ''}:${[...permissions].sort().join(',')}`;
   if (scheduledIdleForKey === scheduleKey) return;
@@ -248,6 +250,15 @@ export function scheduleRoleBasedPreload(
       }, idx * 140);
       activeTimers.push(timer);
     });
+
+    if (isStaffUser) {
+      const dataTimer = setTimeout(() => {
+        void import('./clinicDataCache')
+          .then(({ prefetchClinicCoreDatasets }) => prefetchClinicCoreDatasets(authorized))
+          .catch(() => {});
+      }, secondaryRoutes.length * 140 + 120);
+      activeTimers.push(dataTimer);
+    }
   };
 
   if ('requestIdleCallback' in window) {

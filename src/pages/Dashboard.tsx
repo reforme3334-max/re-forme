@@ -49,9 +49,21 @@ import {
   fetchClinicAppointmentsSWR,
   fetchClinicTreatmentsSWR,
   fetchClinicTherapistsSWR,
+  getCachedClinicDataset,
   hasCachedClinicBundle,
   invalidateClinicDatasets,
 } from '../lib/clinicDataCache';
+
+const mapAppointmentsMetadata = (rawAppointments: any[]) =>
+  (rawAppointments || []).map((app: any) => {
+    const meta = parseAppointmentNoteMetadata(app.notes_seance);
+    return {
+      ...app,
+      therapist_id: meta.therapistId || app.therapist_id,
+      pathology_id: meta.pathologyId,
+      notes_seance: meta.cleanText,
+    };
+  });
 
 // Components
 const StatCard = ({ title, value, icon: Icon, description, colorClass = "text-indigo-600", bgClass = "bg-indigo-50", trend, trendType = "positive" }: any) => {
@@ -110,12 +122,19 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
     return [`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`];
   });
   const [monthPickerTrigger, setMonthPickerTrigger] = useState(0);
-  const [rawData, setRawData] = useState({ 
-    billings: [] as any[], 
-    patients: [] as any[], 
-    appointments: [] as any[], 
-    treatments: [] as any[],
-    therapists: [] as any[]
+  const [rawData, setRawData] = useState(() => {
+    const cachedPatients = getCachedClinicDataset<any[]>('patients') || [];
+    const cachedBillings = getCachedClinicDataset<any[]>('billings') || [];
+    const cachedAppointments = getCachedClinicDataset<any[]>('appointments');
+    const cachedTreatments = getCachedClinicDataset<any[]>('treatments') || [];
+    const cachedTherapists = getCachedClinicDataset<any[]>('therapists') || [];
+    return {
+      billings: cachedBillings,
+      patients: cachedPatients,
+      appointments: cachedAppointments ? mapAppointmentsMetadata(cachedAppointments) : [],
+      treatments: cachedTreatments,
+      therapists: cachedTherapists,
+    };
   });
 
   useEffect(() => {
@@ -144,16 +163,60 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
     };
   }, []);
 
-  const mapAppointmentsMetadata = (rawAppointments: any[]) =>
-    (rawAppointments || []).map((app: any) => {
-      const meta = parseAppointmentNoteMetadata(app.notes_seance);
-      return {
-        ...app,
-        therapist_id: meta.therapistId || app.therapist_id,
-        pathology_id: meta.pathologyId,
-        notes_seance: meta.cleanText,
-      };
-    });
+  const scheduleBackgroundPushSync = (patients: any[], appointments: any[]) => {
+    if (!shouldRunFocusRefetch('dashboard:push_sync', 300_000)) return;
+    const run = () => {
+      try {
+        const nowMs = Date.now();
+        const horizonMs = nowMs + 14 * 24 * 60 * 60 * 1000;
+        const todayStr = getMoroccoTodayStr();
+        const apptsByPatient = new Map<string, any[]>();
+        for (const app of appointments || []) {
+          if (!app?.patient_id || app.statut === 'Annulé' || app.statut === 'Effectué') continue;
+          const tMs = new Date(app.date_heure).getTime();
+          if (isNaN(tMs) || tMs < nowMs - 2 * 60 * 60 * 1000 || tMs > horizonMs) continue;
+          const list = apptsByPatient.get(app.patient_id) || [];
+          list.push(app);
+          apptsByPatient.set(app.patient_id, list);
+        }
+
+        const itemsToSync: BackgroundReminderSyncItem[] = [];
+        for (const pat of patients || []) {
+          const upcomingForPat = apptsByPatient.get(pat.id) || [];
+          const hasPushMeta =
+            typeof pat.notes_antecedents === 'string' &&
+            pat.notes_antecedents.includes('pushSubscriptions');
+          if (upcomingForPat.length === 0 && !hasPushMeta) continue;
+
+          const logs = parsePainLogsFromPatient(pat, pat.id);
+          const evaToday = logs.some((l) => extractPainDayKey(l.date) === todayStr);
+          itemsToSync.push({
+            patientId: pat.id,
+            patientName: `${pat.prenom || ''} ${pat.nom || ''}`.trim() || 'Patient',
+            evaLoggedDate: evaToday ? todayStr : undefined,
+            appointments: upcomingForPat.map((a: any) => ({
+              id: a.id,
+              date_heure: a.date_heure,
+              statut: a.statut,
+              motif: a.notes_seance,
+            })),
+          });
+          if (itemsToSync.length >= 150) break;
+        }
+        if (itemsToSync.length > 0) {
+          void syncPatientsBatchBackgroundReminders(itemsToSync);
+        }
+      } catch {
+        // Non-blocking sync
+      }
+    };
+
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      (window as any).requestIdleCallback(run, { timeout: 2500 });
+    } else {
+      setTimeout(run, 900);
+    }
+  };
 
   const fetchData = async (forceRefresh = false) => {
     markRefreshedNow('dashboard:focus');
@@ -193,63 +256,40 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
 
       const patients = patRes.data || [];
       const billings = billRes.data || [];
-      const appointments = mapAppointmentsMetadata(appRes.data || []);
+      const rawAppts = appRes.data || [];
       const treatments = treatRes.data || [];
       const therapists = therRes.data || [];
 
-      setRawData({
-        patients,
-        billings,
-        appointments,
-        treatments,
-        therapists,
+      const allFromCache =
+        patRes.fromCache &&
+        billRes.fromCache &&
+        appRes.fromCache &&
+        treatRes.fromCache &&
+        therRes.fromCache;
+
+      const mappedAppts = mapAppointmentsMetadata(rawAppts);
+
+      setRawData((prev) => {
+        if (
+          allFromCache &&
+          prev.patients === patients &&
+          prev.billings === billings &&
+          prev.treatments === treatments &&
+          prev.therapists === therapists &&
+          prev.appointments.length === rawAppts.length
+        ) {
+          return prev;
+        }
+        return {
+          patients,
+          billings,
+          appointments: mappedAppts,
+          treatments,
+          therapists,
+        };
       });
 
-      // Throttle heavy background push reminder sync (at most once every 5 minutes)
-      if (shouldRunFocusRefetch('dashboard:push_sync', 300_000)) {
-        try {
-          const nowMs = Date.now();
-          const horizonMs = nowMs + 14 * 24 * 60 * 60 * 1000;
-          const todayStr = getMoroccoTodayStr();
-          const apptsByPatient = new Map<string, any[]>();
-          for (const app of appointments || []) {
-            if (!app?.patient_id || app.statut === 'Annulé' || app.statut === 'Effectué') continue;
-            const tMs = new Date(app.date_heure).getTime();
-            if (isNaN(tMs) || tMs < nowMs - 2 * 60 * 60 * 1000 || tMs > horizonMs) continue;
-            const list = apptsByPatient.get(app.patient_id) || [];
-            list.push(app);
-            apptsByPatient.set(app.patient_id, list);
-          }
-
-          const itemsToSync: BackgroundReminderSyncItem[] = [];
-          for (const pat of patients || []) {
-            const upcomingForPat = apptsByPatient.get(pat.id) || [];
-            const hasPushMeta =
-              typeof pat.notes_antecedents === 'string' && pat.notes_antecedents.includes('pushSubscriptions');
-            if (upcomingForPat.length === 0 && !hasPushMeta) continue;
-
-            const logs = parsePainLogsFromPatient(pat, pat.id);
-            const evaToday = logs.some((l) => extractPainDayKey(l.date) === todayStr);
-            itemsToSync.push({
-              patientId: pat.id,
-              patientName: `${pat.prenom || ''} ${pat.nom || ''}`.trim() || 'Patient',
-              evaLoggedDate: evaToday ? todayStr : undefined,
-              appointments: upcomingForPat.map((a: any) => ({
-                id: a.id,
-                date_heure: a.date_heure,
-                statut: a.statut,
-                motif: a.notes_seance,
-              })),
-            });
-            if (itemsToSync.length >= 150) break;
-          }
-          if (itemsToSync.length > 0) {
-            void syncPatientsBatchBackgroundReminders(itemsToSync);
-          }
-        } catch {
-          // Non-blocking sync
-        }
-      }
+      scheduleBackgroundPushSync(patients, mappedAppts);
     } catch (err) {
       console.error('Unexpected error in fetchData:', err);
     } finally {
@@ -257,201 +297,202 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
     }
   };
 
-  const dashboardData = useMemo(() => {
+  const indexedData = useMemo(() => {
+    const patients = rawData.patients || [];
+    const rawAppointments = rawData.appointments || [];
+    const treatments = rawData.treatments || [];
+    const therapists = rawData.therapists || [];
+
+    const patientsMap = new Map<string, any>();
+    const parsedPatients: Array<{ patient: any; createdTime: number; createdYm: string }> = [];
+    for (const p of patients) {
+      if (p?.id) patientsMap.set(p.id, p);
+      const d = parseClinicDate(p.created_at || new Date());
+      const t = d.getTime();
+      const ym = Number.isFinite(t)
+        ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+        : '';
+      parsedPatients.push({ patient: p, createdTime: t, createdYm: ym });
+    }
+
+    const appointmentsByIdMap = new Map<string, any>();
+    const appointmentsByPatientId = new Map<string, any[]>();
+    const parsedAppointments: Array<{
+      appt: any;
+      date: Date;
+      time: number;
+      ym: string;
+    }> = [];
+
+    for (const a of rawAppointments) {
+      if (a?.id) appointmentsByIdMap.set(a.id, a);
+      if (a?.patient_id) {
+        let arr = appointmentsByPatientId.get(a.patient_id);
+        if (!arr) {
+          arr = [];
+          appointmentsByPatientId.set(a.patient_id, arr);
+        }
+        arr.push(a);
+      }
+      const d = parseClinicDate(a.date_heure);
+      const t = d.getTime();
+      const ym = Number.isFinite(t)
+        ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+        : '';
+      parsedAppointments.push({ appt: a, date: d, time: t, ym });
+    }
+
+    const treatmentsByPatientId = new Map<string, any[]>();
+    for (const tr of treatments) {
+      if (!tr?.patient_id) continue;
+      let arr = treatmentsByPatientId.get(tr.patient_id);
+      if (!arr) {
+        arr = [];
+        treatmentsByPatientId.set(tr.patient_id, arr);
+      }
+      arr.push(tr);
+    }
+
+    const cleanBillings = sanitizeBillings(rawData.billings || [], rawAppointments);
+    const paidBillings: Array<{ bill: any; billDate: Date; time: number; ym: string }> = [];
+    const unpaidBillings: any[] = [];
+
+    for (const b of cleanBillings) {
+      if (isPaidBillingStatus(b.statut)) {
+        const billDate = getBillDate(b, appointmentsByIdMap);
+        const time = billDate.getTime();
+        const ym = Number.isFinite(time)
+          ? `${billDate.getFullYear()}-${String(billDate.getMonth() + 1).padStart(2, '0')}`
+          : '';
+        paidBillings.push({ bill: b, billDate, time, ym });
+      } else if (isUnpaidBillingStatus(b.statut)) {
+        unpaidBillings.push(b);
+      }
+    }
+
+    const activePathologyByPatientId = new Map<string, ReturnType<typeof getActivePathologySummary>>();
+    for (const p of patients) {
+      const pAppts = appointmentsByPatientId.get(p.id) || [];
+      const pTreats = treatmentsByPatientId.get(p.id) || [];
+      activePathologyByPatientId.set(p.id, getActivePathologySummary(p, pAppts, pTreats));
+    }
+
+    return {
+      patients,
+      therapists,
+      patientsMap,
+      appointmentsByIdMap,
+      appointmentsByPatientId,
+      treatmentsByPatientId,
+      parsedPatients,
+      parsedAppointments,
+      paidBillings,
+      unpaidBillings,
+      activePathologyByPatientId,
+    };
+  }, [rawData]);
+
+  // Filter-independent metrics (computed once when clinic datasets update, NOT when changing date filters)
+  const baseMetrics = useMemo(() => {
     const now = getMoroccoNow();
-    const dateRange = getDateRange(filter, customDate, selectedMonths, customDayRange);
-    const prevDateRange = getPreviousDateRange(filter, customDate, selectedMonths, customDayRange);
-    const filterLabel = dateRange.label;
+    const {
+      patients,
+      patientsMap,
+      appointmentsByPatientId,
+      paidBillings,
+      unpaidBillings,
+      activePathologyByPatientId,
+    } = indexedData;
 
-    const cleanBillings = sanitizeBillings(rawData.billings, rawData.appointments);
-    const nonCancelledAppointments = rawData.appointments.filter(a => a.statut !== 'Annulé');
+    // Impayés global
+    const impayesTotal = sumMoney(unpaidBillings, (b) => b.montant);
 
-    // 1. CA (selon filtre et période précédente)
-    const paidBillings = cleanBillings.filter(b => isPaidBillingStatus(b.statut));
-    
-    const ca = sumMoney(
-      paidBillings.filter(b => isDateInRange(getBillDate(b), dateRange)),
-      b => b.montant
-    );
-      
-    const prevCa = prevDateRange.startDate 
-      ? sumMoney(
-          paidBillings.filter(b => isDateInRange(getBillDate(b), prevDateRange)),
-          b => b.montant
-        )
-      : undefined;
-      
-    const caTrend = calcTrend(ca, prevCa);
+    // Patients sans accès
+    const patientsSansAcces = patients.filter((p) => !p.has_access);
 
-    // 2. Nouveaux Patients
-    const nouveauxPatients = rawData.patients
-      .filter(p => isDateInRange(p.created_at || new Date(), dateRange)).length;
-      
-    const prevNouveauxPatients = prevDateRange.startDate
-      ? rawData.patients.filter(p => isDateInRange(p.created_at || new Date(), prevDateRange)).length
-      : undefined;
-      
-    const patientsTrend = calcTrend(nouveauxPatients, prevNouveauxPatients);
+    // LineChart: 6 derniers mois de chiffre d'affaires (single O(B) pass)
+    const monthBuckets = new Map<string, number>();
+    for (const { bill, ym } of paidBillings) {
+      if (!ym) continue;
+      monthBuckets.set(ym, roundMoney((monthBuckets.get(ym) || 0) + roundMoney(bill.montant)));
+    }
 
-    // 3. Taux de Présence au lieu de Taux d'Occupation
-    const presentAppts = nonCancelledAppointments.filter(a => isDateInRange(a.date_heure, dateRange) && a.statut === 'Effectué').length;
-    const pastAppts = nonCancelledAppointments.filter(a => isDateInRange(a.date_heure, dateRange) && (parseClinicDate(a.date_heure) < now)).length;
-    const occupation = pastAppts > 0 ? Math.round((presentAppts / pastAppts) * 100) : 100;
-    
-    // Total Séances (for the 6th card)
-    const booked = nonCancelledAppointments.filter(a => isDateInRange(a.date_heure, dateRange)).length;
-    const prevBooked = prevDateRange.startDate
-      ? nonCancelledAppointments.filter(a => isDateInRange(a.date_heure, prevDateRange)).length
-      : undefined;
-    const seancesTrend = calcTrend(booked, prevBooked);
-    
-    const prevPresentAppts = prevDateRange.startDate
-      ? nonCancelledAppointments.filter(a => isDateInRange(a.date_heure, prevDateRange) && a.statut === 'Effectué').length
-      : 0;
-    const prevPastAppts = prevDateRange.startDate
-      ? nonCancelledAppointments.filter(a => isDateInRange(a.date_heure, prevDateRange) && (parseClinicDate(a.date_heure) < now)).length
-      : 0;
-    const prevOccupation = prevPastAppts > 0 ? Math.round((prevPresentAppts / prevPastAppts) * 100) : 100;
-    const occupationTrend = prevDateRange.startDate ? occupation - prevOccupation : undefined;
-
-    // 4. Impayés (Total global — source unique alignée avec l'onglet Finance)
-    const unpaidBillings = cleanBillings.filter(b => isUnpaidBillingStatus(b.statut));
-    const impayesTotal = sumMoney(unpaidBillings, b => b.montant);
-
-    // 5. Patients sans accès
-    const patientsSansAcces = rawData.patients.filter(p => !p.has_access);
-
-    // LineChart: 6 derniers mois de chiffre d'affaires
     const last6Months: { month: number; year: number; name: string; DH: number }[] = [];
     for (let i = 5; i >= 0; i--) {
       const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const monthBills = paidBillings.filter(b => {
-        const bd = getBillDate(b);
-        return bd.getMonth() === d.getMonth() && bd.getFullYear() === d.getFullYear();
-      });
+      const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
       last6Months.push({
         month: d.getMonth(),
         year: d.getFullYear(),
         name: d.toLocaleDateString('fr-FR', { month: 'short' }),
-        DH: sumMoney(monthBills, b => b.montant),
+        DH: monthBuckets.get(ym) || 0,
       });
-    }
-
-    // BarChart: Team workload
-    const teamMap = new Map();
-    if (rawData.therapists && rawData.therapists.length > 0) {
-      rawData.therapists.forEach(t => {
-        const fullName = `${t.prenom} ${t.nom}`;
-        teamMap.set(fullName, 0);
-      });
-    } else {
-      teamMap.set('Mr HADDAOUI Younes', 0);
-    }
-
-    const therapistsMap = new Map<string, string>(
-      rawData.therapists ? rawData.therapists.map(t => [t.id, `${t.prenom} ${t.nom}`]) : []
-    );
-
-    rawData.appointments.filter(a => isDateInRange(a.date_heure, dateRange)).forEach(a => {
-      let therapistName = 'Mr HADDAOUI Younes';
-      if (a.therapist_id) {
-        therapistName = therapistsMap.get(a.therapist_id) || `Thérapeute ${a.therapist_id.substring(0,4)}`;
-      }
-      teamMap.set(therapistName, (teamMap.get(therapistName) || 0) + 1);
-    });
-    const teamChartData = Array.from(teamMap, ([name, seances]) => ({ name, seances }));
-
-    // PieChart: Care types (Motifs)
-    const actsMap = new Map();
-    rawData.appointments.filter(a => isDateInRange(a.date_heure, dateRange)).forEach(a => {
-      const rawAct = parseAppointmentNoteMetadata(
-        String(a.treatments?.motif || a.notes_seance || a.motif || 'Général')
-      ).cleanText || 'Général';
-      const parts = rawAct.split(/\s*(?:\+|\/|&)\s*/).map(p => p.trim()).filter(Boolean);
-      const actsToCount = parts.length > 0 ? parts : ['Général'];
-      actsToCount.forEach(act => {
-        actsMap.set(act, (actsMap.get(act) || 0) + 1);
-      });
-    });
-    const actsChartData = Array.from(actsMap, ([name, value]) => ({ name, value })).sort((a,b) => b.value - a.value).slice(0, 8);
-    if (actsChartData.length === 0) actsChartData.push({ name: 'Aucun soin', value: 1 });
-
-    // PieChart: Pathologies
-    const pathologyMap = new Map();
-    const patientIdsWithAppointments = new Set(
-      rawData.appointments
-        .filter(a => isDateInRange(a.date_heure, dateRange))
-        .map(a => a.patient_id)
-        .filter(Boolean)
-    );
-
-    rawData.patients.forEach(p => {
-      if (patientIdsWithAppointments.has(p.id)) {
-        const pathoSummary = getActivePathologySummary(p, rawData.appointments, rawData.treatments);
-        const rawPatho =
-          pathoSummary.activePathologyName !== 'Non renseigné'
-            ? pathoSummary.activePathologyName
-            : p.pathologie;
-        let patho = rawPatho ? rawPatho.trim() : 'Non renseignée';
-        patho = patho.charAt(0).toUpperCase() + patho.slice(1);
-        pathologyMap.set(patho, (pathologyMap.get(patho) || 0) + 1);
-      }
-    });
-    const pathologyChartData = Array.from(pathologyMap, ([name, value]) => ({ name, value }))
-      .sort((a,b) => b.value - a.value)
-      .slice(0, 8);
-    
-    if (pathologyChartData.length === 0) {
-      pathologyChartData.push({ name: 'Aucune donnée', value: 1 });
     }
 
     // Top 5 Impayés
-    const unpaidMap = new Map<string, { id: string; name: string; amount: number; sessions: number; email?: string; telephone?: string }>();
-    const patientsMap = new Map(rawData.patients.map(p => [p.id, p]));
-    
-    unpaidBillings.forEach(b => {
+    const unpaidMap = new Map<
+      string,
+      { id: string; name: string; amount: number; sessions: number; email?: string; telephone?: string }
+    >();
+    for (const b of unpaidBillings) {
       const p = (b.patients as any) || patientsMap.get(b.patient_id);
       if (p) {
         const pName = `${p.prenom} ${p.nom}`;
-        const current = unpaidMap.get(p.id) || { id: p.id, name: pName, amount: 0, sessions: 0, email: p.email, telephone: p.telephone };
+        const current = unpaidMap.get(p.id) || {
+          id: p.id,
+          name: pName,
+          amount: 0,
+          sessions: 0,
+          email: p.email,
+          telephone: p.telephone,
+        };
         current.amount = roundMoney(current.amount + roundMoney(b.montant));
         current.sessions += 1;
         unpaidMap.set(p.id, current);
       }
-    });
+    }
+    const topUnpaidList = Array.from(unpaidMap.values())
+      .sort((a, b) => b.amount - a.amount)
+      .slice(0, 5);
 
-    const topUnpaidList = Array.from(unpaidMap.values()).sort((a, b) => b.amount - a.amount).slice(0, 5);
-
-    // Compute Attendance Alerts (Patients who stopped coming / did not complete their sessions)
+    // Attendance Alerts (O(P + A))
     const attendanceAlerts: any[] = [];
-    const nowLocalDate = new Date();
-    
-    rawData.patients.forEach(p => {
-      const pAppts = rawData.appointments.filter(a => a.patient_id === p.id);
-      const pathoSummary = getActivePathologySummary(p, pAppts, rawData.treatments);
+    const nowLocalMs = Date.now();
+
+    for (const p of patients) {
+      const pAppts = appointmentsByPatientId.get(p.id) || [];
+      const pathoSummary = activePathologyByPatientId.get(p.id);
+      if (!pathoSummary) continue;
+
       const completedAppts = pathoSummary.activePerformedAppointments;
-
-      const upcomingAppts = pAppts.filter(a => {
-        if (a.statut === 'Annulé') return false;
-        const apptDate = parseClinicDate(a.date_heure);
-        return apptDate >= nowLocalDate;
-      });
-
       const completedCount = pathoSummary.activePerformedCount;
-      const hasUpcoming = upcomingAppts.length > 0;
 
-      let lastApptDate: Date | null = null;
-      if (completedAppts.length > 0) {
-        const sortedCompleted = [...completedAppts].sort((a, b) => parseClinicDate(b.date_heure).getTime() - parseClinicDate(a.date_heure).getTime());
-        lastApptDate = parseClinicDate(sortedCompleted[0].date_heure);
-      } else if (pathoSummary.activeAppointments.length > 0) {
-        const pastAppts = pathoSummary.activeAppointments.filter(a => a.statut !== 'Annulé' && parseClinicDate(a.date_heure) < nowLocalDate);
-        if (pastAppts.length > 0) {
-          const sortedPast = [...pastAppts].sort((a, b) => parseClinicDate(b.date_heure).getTime() - parseClinicDate(a.date_heure).getTime());
-          lastApptDate = parseClinicDate(sortedPast[0].date_heure);
+      let hasUpcoming = false;
+      for (const a of pAppts) {
+        if (a.statut === 'Annulé') continue;
+        if (parseClinicDate(a.date_heure).getTime() >= nowLocalMs) {
+          hasUpcoming = true;
+          break;
         }
       }
 
+      let lastApptTime: number | null = null;
+      if (completedAppts.length > 0) {
+        for (const ca of completedAppts) {
+          const ts = parseClinicDate(ca.date_heure).getTime();
+          if (lastApptTime === null || ts > lastApptTime) lastApptTime = ts;
+        }
+      } else if (pathoSummary.activeAppointments.length > 0) {
+        for (const aa of pathoSummary.activeAppointments) {
+          if (aa.statut === 'Annulé') continue;
+          const ts = parseClinicDate(aa.date_heure).getTime();
+          if (ts < nowLocalMs && (lastApptTime === null || ts > lastApptTime)) {
+            lastApptTime = ts;
+          }
+        }
+      }
+
+      const lastApptDate = lastApptTime !== null ? new Date(lastApptTime) : null;
       const prescribedSessions = pathoSummary.activePrescribedCount;
 
       if (prescribedSessions > 0 && completedCount < prescribedSessions && !hasUpcoming) {
@@ -467,11 +508,10 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
           telephone: p.telephone,
           lastSessionDate: lastApptDate,
           completedCount,
-          prescribedSessions
+          prescribedSessions,
         });
       } else if (lastApptDate && !hasUpcoming) {
-        // Calculate days of inactivity
-        const diffMs = nowLocalDate.getTime() - lastApptDate.getTime();
+        const diffMs = nowLocalMs - lastApptDate.getTime();
         const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
         if (diffDays >= 14) {
           attendanceAlerts.push({
@@ -487,18 +527,191 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
             lastSessionDate: lastApptDate,
             completedCount,
             prescribedSessions,
-            inactiveDays: diffDays
+            inactiveDays: diffDays,
           });
         }
       }
-    });
+    }
 
-    // Sort alerts by urgency (discontinued first, then by duration of inactivity)
     attendanceAlerts.sort((a, b) => {
       if (a.type === 'discontinued' && b.type !== 'discontinued') return -1;
       if (a.type !== 'discontinued' && b.type === 'discontinued') return 1;
       return (b.inactiveDays || 0) - (a.inactiveDays || 0);
     });
+
+    return {
+      impayesTotal,
+      last6Months,
+      topUnpaidList,
+      patientsSansAccesCount: patientsSansAcces.length,
+      patientsSansAccesList: patientsSansAcces.slice(0, 10),
+      attendanceAlerts,
+    };
+  }, [indexedData]);
+
+  // Period-dependent KPIs and charts (O(P + A + B) using pre-parsed timestamps)
+  const periodMetrics = useMemo(() => {
+    const nowMs = getMoroccoNow().getTime();
+    const dateRange = getDateRange(filter, customDate, selectedMonths, customDayRange);
+    const prevDateRange = getPreviousDateRange(filter, customDate, selectedMonths, customDayRange);
+    const filterLabel = dateRange.label;
+
+    const matchFast = (
+      time: number,
+      ym: string,
+      range: ReturnType<typeof getDateRange>
+    ): boolean => {
+      if (range.monthKeys !== undefined) {
+        return range.monthKeys.size > 0 && range.monthKeys.has(ym);
+      }
+      if (!range.startDate || !range.endDate) return true;
+      return time >= range.startDate.getTime() && time <= range.endDate.getTime();
+    };
+
+    const {
+      therapists,
+      patientsMap,
+      parsedPatients,
+      parsedAppointments,
+      paidBillings,
+      activePathologyByPatientId,
+    } = indexedData;
+
+    const hasPrev = Boolean(prevDateRange.startDate && prevDateRange.endDate);
+
+    // 1. CA
+    let caCents = 0;
+    let prevCaCents = 0;
+    for (const item of paidBillings) {
+      const cents = Math.round((roundMoney(item.bill.montant) + Number.EPSILON) * 100);
+      if (matchFast(item.time, item.ym, dateRange)) {
+        caCents += cents;
+      }
+      if (hasPrev && matchFast(item.time, item.ym, prevDateRange)) {
+        prevCaCents += cents;
+      }
+    }
+    const ca = caCents / 100;
+    const prevCa = hasPrev ? prevCaCents / 100 : undefined;
+    const caTrend = calcTrend(ca, prevCa);
+
+    // 2. Nouveaux patients
+    let nouveauxPatients = 0;
+    let prevNouveauxPatients = 0;
+    for (const item of parsedPatients) {
+      if (matchFast(item.createdTime, item.createdYm, dateRange)) {
+        nouveauxPatients += 1;
+      }
+      if (hasPrev && matchFast(item.createdTime, item.createdYm, prevDateRange)) {
+        prevNouveauxPatients += 1;
+      }
+    }
+    const patientsTrend = calcTrend(
+      nouveauxPatients,
+      hasPrev ? prevNouveauxPatients : undefined
+    );
+
+    // 3. Séances, présence, équipe, motifs & patients concernés
+    let presentAppts = 0;
+    let pastAppts = 0;
+    let booked = 0;
+    let prevPresentAppts = 0;
+    let prevPastAppts = 0;
+    let prevBooked = 0;
+
+    const teamMap = new Map<string, number>();
+    if (therapists.length > 0) {
+      for (const t of therapists) {
+        teamMap.set(`${t.prenom} ${t.nom}`, 0);
+      }
+    } else {
+      teamMap.set('Mr HADDAOUI Younes', 0);
+    }
+
+    const therapistsMap = new Map<string, string>(
+      therapists.map((t: any) => [t.id, `${t.prenom} ${t.nom}`])
+    );
+    const actsMap = new Map<string, number>();
+    const patientIdsWithAppointments = new Set<string>();
+
+    for (const { appt, time, ym } of parsedAppointments) {
+      const inCurrent = matchFast(time, ym, dateRange);
+      const inPrev = hasPrev && matchFast(time, ym, prevDateRange);
+
+      if (appt.statut !== 'Annulé') {
+        if (inCurrent) {
+          booked += 1;
+          if (appt.statut === 'Effectué') presentAppts += 1;
+          if (time < nowMs) pastAppts += 1;
+        }
+        if (inPrev) {
+          prevBooked += 1;
+          if (appt.statut === 'Effectué') prevPresentAppts += 1;
+          if (time < nowMs) prevPastAppts += 1;
+        }
+      }
+
+      if (inCurrent) {
+        let therapistName = 'Mr HADDAOUI Younes';
+        if (appt.therapist_id) {
+          therapistName =
+            therapistsMap.get(appt.therapist_id) ||
+            `Thérapeute ${String(appt.therapist_id).substring(0, 4)}`;
+        }
+        teamMap.set(therapistName, (teamMap.get(therapistName) || 0) + 1);
+
+        const rawAct =
+          parseAppointmentNoteMetadata(
+            String(appt.treatments?.motif || appt.notes_seance || appt.motif || 'Général')
+          ).cleanText || 'Général';
+        const parts = rawAct
+          .split(/\s*(?:\+|\/|&)\s*/)
+          .map((p) => p.trim())
+          .filter(Boolean);
+        const actsToCount = parts.length > 0 ? parts : ['Général'];
+        for (const act of actsToCount) {
+          actsMap.set(act, (actsMap.get(act) || 0) + 1);
+        }
+
+        if (appt.patient_id) {
+          patientIdsWithAppointments.add(appt.patient_id);
+        }
+      }
+    }
+
+    const occupation = pastAppts > 0 ? Math.round((presentAppts / pastAppts) * 100) : 100;
+    const prevOccupation =
+      prevPastAppts > 0 ? Math.round((prevPresentAppts / prevPastAppts) * 100) : 100;
+    const seancesTrend = calcTrend(booked, hasPrev ? prevBooked : undefined);
+    const occupationTrend = hasPrev ? occupation - prevOccupation : undefined;
+
+    const teamChartData = Array.from(teamMap, ([name, seances]) => ({ name, seances }));
+    const actsChartData = Array.from(actsMap, ([name, value]) => ({ name, value }))
+      .sort((a, b) => b.value - a.value)
+      .slice(0, 8);
+    if (actsChartData.length === 0) actsChartData.push({ name: 'Aucun soin', value: 1 });
+
+    // PieChart: Pathologies (O(|activePatients|))
+    const pathologyMap = new Map<string, number>();
+    for (const pid of patientIdsWithAppointments) {
+      const p = patientsMap.get(pid);
+      if (!p) continue;
+      const pathoSummary = activePathologyByPatientId.get(pid);
+      const rawPatho =
+        pathoSummary && pathoSummary.activePathologyName !== 'Non renseigné'
+          ? pathoSummary.activePathologyName
+          : p.pathologie;
+      let patho = rawPatho ? String(rawPatho).trim() : 'Non renseignée';
+      patho = patho.charAt(0).toUpperCase() + patho.slice(1);
+      pathologyMap.set(patho, (pathologyMap.get(patho) || 0) + 1);
+    }
+
+    const pathologyChartData = Array.from(pathologyMap, ([name, value]) => ({ name, value }))
+      .sort((a, b) => b.value - a.value)
+      .slice(0, 8);
+    if (pathologyChartData.length === 0) {
+      pathologyChartData.push({ name: 'Aucune donnée', value: 1 });
+    }
 
     return {
       ca,
@@ -509,18 +722,20 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
       occupationTrend,
       booked,
       seancesTrend,
-      impayesTotal,
       filterLabel,
-      last6Months,
       teamChartData,
       actsChartData,
       pathologyChartData,
-      topUnpaidList,
-      patientsSansAccesCount: patientsSansAcces.length,
-      patientsSansAccesList: patientsSansAcces.slice(0, 10),
-      attendanceAlerts: attendanceAlerts
     };
-  }, [rawData, filter, customDate, selectedMonths, customDayRange]);
+  }, [indexedData, filter, customDate, selectedMonths, customDayRange]);
+
+  const dashboardData = useMemo(
+    () => ({
+      ...baseMetrics,
+      ...periodMetrics,
+    }),
+    [baseMetrics, periodMetrics]
+  );
 
   const recentPainPatients = useMemo(() => {
     return (rawData.patients || [])
@@ -573,103 +788,106 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
 
   const patientReminderData = useMemo(() => {
     const now = getMoroccoNow();
+    const nowMs = now.getTime();
     const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const patientsMap = new Map<string, any>(
-      (rawData.patients || []).map((p: any) => [p.id, p])
-    );
+    const todayStartMs = todayStart.getTime();
+    const { patients, patientsMap, appointmentsByPatientId, parsedAppointments } = indexedData;
 
     // 1. Prochains RDV (Aujourd'hui & Demain)
-    const upcomingRdvReminders = (rawData.appointments || [])
-      .filter((a: any) => {
-        if (!a.patient_id || a.statut === 'Annulé' || a.statut === 'En attente' || a.statut === 'Effectué' || a.statut === 'Impayé') {
-          return false;
-        }
-        if (a.notes_seance && String(a.notes_seance).includes('[DEMANDE')) return false;
-        const d = parseClinicDate(a.date_heure);
-        if (isNaN(d.getTime()) || d <= now) return false;
-        const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-        const diffDays = Math.round((dayStart.getTime() - todayStart.getTime()) / (1000 * 60 * 60 * 24));
-        return diffDays >= 0 && diffDays <= 1;
-      })
-      .map((a: any) => {
-        const pat = patientsMap.get(a.patient_id);
-        if (!pat) return null;
-        const d = parseClinicDate(a.date_heure);
-        const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-        const diffDays = Math.round((dayStart.getTime() - todayStart.getTime()) / (1000 * 60 * 60 * 24));
-        return {
-          appointmentId: a.id,
-          patientId: pat.id,
-          nom: pat.nom,
-          prenom: pat.prenom,
-          telephone: pat.telephone,
-          date_heure: a.date_heure,
-          motif: a.notes_seance || 'Séance de suivi',
-          isToday: diffDays === 0,
-          timeLabel: d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
-          dateLabel: d.toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' }),
-        };
-      })
-      .filter(Boolean)
-      .sort((a: any, b: any) => parseClinicDate(a.date_heure).getTime() - parseClinicDate(b.date_heure).getTime()) as any[];
+    const upcomingRdvReminders: any[] = [];
+    for (const { appt: a, date: d, time } of parsedAppointments) {
+      if (
+        !a.patient_id ||
+        a.statut === 'Annulé' ||
+        a.statut === 'En attente' ||
+        a.statut === 'Effectué' ||
+        a.statut === 'Impayé'
+      ) {
+        continue;
+      }
+      if (a.notes_seance && String(a.notes_seance).includes('[DEMANDE')) continue;
+      if (isNaN(time) || time <= nowMs) continue;
+      const dayStartMs = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+      const diffDays = Math.round((dayStartMs - todayStartMs) / 86_400_000);
+      if (diffDays < 0 || diffDays > 1) continue;
 
-    // 2. Patients actifs à encourager pour le score EVA (pas d'évaluation récente sur 3 jours ou avant un RDV imminent)
+      const pat = patientsMap.get(a.patient_id);
+      if (!pat) continue;
+      upcomingRdvReminders.push({
+        appointmentId: a.id,
+        patientId: pat.id,
+        nom: pat.nom,
+        prenom: pat.prenom,
+        telephone: pat.telephone,
+        date_heure: a.date_heure,
+        motif: a.notes_seance || 'Séance de suivi',
+        isToday: diffDays === 0,
+        timeLabel: d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
+        dateLabel: d.toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' }),
+        _ts: time,
+      });
+    }
+    upcomingRdvReminders.sort((a, b) => a._ts - b._ts);
+
+    // 2. Patients actifs à encourager pour le score EVA (O(P + A) via appointmentsByPatientId)
     const threeDaysAgo = new Date(todayStart);
     threeDaysAgo.setDate(threeDaysAgo.getDate() - 3);
+    const threeDaysAgoMs = threeDaysAgo.getTime();
     const fourteenDaysAgo = new Date(todayStart);
     fourteenDaysAgo.setDate(fourteenDaysAgo.getDate() - 14);
+    const fourteenDaysAgoMs = fourteenDaysAgo.getTime();
     const sevenDaysAhead = new Date(todayStart);
     sevenDaysAhead.setDate(sevenDaysAhead.getDate() + 7);
+    const sevenDaysAheadMs = sevenDaysAhead.getTime();
 
-    const evaEncouragementTargets = (rawData.patients || [])
-      .map((pat: any) => {
-        const pAppts = (rawData.appointments || []).filter(
-          (a: any) => a.patient_id === pat.id && a.statut !== 'Annulé'
-        );
-        const hasImminentOrRecentCare = pAppts.some((a: any) => {
-          const d = parseClinicDate(a.date_heure);
-          return d >= fourteenDaysAgo && d <= sevenDaysAhead;
-        });
-        if (!hasImminentOrRecentCare) return null;
+    const evaEncouragementTargets: any[] = [];
+    for (const pat of patients) {
+      const pAppts = appointmentsByPatientId.get(pat.id);
+      if (!pAppts || pAppts.length === 0) continue;
 
-        const logs = parsePainLogsFromPatient(pat, pat.id);
-        const latestLog = logs[0] || null;
-        const latestDayKey = latestLog ? extractPainDayKey(latestLog.date) : '';
-        const latestDateObj = latestDayKey ? parseClinicDate(latestDayKey) : null;
-        const hasRecentEva = Boolean(latestDateObj && latestDateObj >= threeDaysAgo);
+      let hasImminentOrRecentCare = false;
+      let nextApptDate: string | null = null;
+      let nextApptTs = Infinity;
 
-        if (hasRecentEva) return null;
-
-        const nextAppt = pAppts
-          .filter((a: any) => a.statut !== 'En attente' && parseClinicDate(a.date_heure) > now)
-          .sort((a: any, b: any) => parseClinicDate(a.date_heure).getTime() - parseClinicDate(b.date_heure).getTime())[0];
-
-        return {
-          patientId: pat.id,
-          nom: pat.nom,
-          prenom: pat.prenom,
-          telephone: pat.telephone,
-          pathologie: pat.pathologie,
-          lastEvaDate: latestDayKey,
-          lastEvaScore: latestLog?.score ?? null,
-          nextApptDate: nextAppt?.date_heure || null,
-        };
-      })
-      .filter(Boolean)
-      .sort((a: any, b: any) => {
-        if (a.nextApptDate && !b.nextApptDate) return -1;
-        if (!a.nextApptDate && b.nextApptDate) return 1;
-        if (a.nextApptDate && b.nextApptDate) {
-          return parseClinicDate(a.nextApptDate).getTime() - parseClinicDate(b.nextApptDate).getTime();
+      for (const a of pAppts) {
+        if (a.statut === 'Annulé') continue;
+        const ts = parseClinicDate(a.date_heure).getTime();
+        if (ts >= fourteenDaysAgoMs && ts <= sevenDaysAheadMs) {
+          hasImminentOrRecentCare = true;
         }
-        return 0;
-      }) as any[];
+        if (a.statut !== 'En attente' && ts > nowMs && ts < nextApptTs) {
+          nextApptTs = ts;
+          nextApptDate = a.date_heure;
+        }
+      }
+      if (!hasImminentOrRecentCare) continue;
+
+      const logs = parsePainLogsFromPatient(pat, pat.id);
+      const latestLog = logs[0] || null;
+      const latestDayKey = latestLog ? extractPainDayKey(latestLog.date) : '';
+      const latestDateTs = latestDayKey ? parseClinicDate(latestDayKey).getTime() : NaN;
+      if (!isNaN(latestDateTs) && latestDateTs >= threeDaysAgoMs) continue;
+
+      evaEncouragementTargets.push({
+        patientId: pat.id,
+        nom: pat.nom,
+        prenom: pat.prenom,
+        telephone: pat.telephone,
+        pathologie: pat.pathologie,
+        lastEvaDate: latestDayKey,
+        lastEvaScore: latestLog?.score ?? null,
+        nextApptDate,
+        _nextTs: nextApptDate ? nextApptTs : Infinity,
+      });
+    }
+
+    evaEncouragementTargets.sort((a, b) => a._nextTs - b._nextTs);
 
     return {
       upcomingRdvReminders,
       evaEncouragementTargets,
     };
-  }, [rawData.appointments, rawData.patients]);
+  }, [indexedData]);
 
   const quickSessionStats = useMemo(() => {
     const clinicNow = getMoroccoNow();

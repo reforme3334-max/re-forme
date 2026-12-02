@@ -13,6 +13,7 @@ import {
   fetchClinicBillingsSWR,
   fetchClinicTherapistsSWR,
   fetchClinicMotifsSWR,
+  getCachedClinicDataset,
   hasCachedClinicBundle,
   invalidateClinicDatasets,
 } from '@/lib/clinicDataCache';
@@ -25,6 +26,8 @@ import {
   parsePatientMutuelle,
   serializeAtcdWithMutuelle,
   serializeAtcdWithClubOnly,
+  fetchAdminPartnerClubs,
+  mergePartnerClubsWithPatients,
   fetchPartnerClubs,
   upsertPartnerClub,
   removePartnerClub,
@@ -69,7 +72,6 @@ import { NewPathologyModal } from './NewPathologyModal';
 import { STANDARD_MOTIFS } from '@/lib/motifUtils';
 import {
   getActivePathologySummary,
-  resolvePatientPathologies,
   savePathologiesToPatientNotes,
 } from '@/lib/pathologyUtils';
 import {
@@ -78,7 +80,19 @@ import {
   passwordChangeSchema,
   formatZodError,
 } from '@/lib/validationSchemas';
-import Papa from 'papaparse';
+
+const computeMutuelleBillingIds = (billData: any[] | null | undefined): Set<string> => {
+  const mutIds = new Set<string>();
+  for (const b of billData || []) {
+    if (
+      b?.patient_id &&
+      (b.type_paiement === 'Mutuelle' || b.type_paiement === 'Tiers-payant')
+    ) {
+      mutIds.add(b.patient_id);
+    }
+  }
+  return mutIds;
+};
 
 interface Patient {
   id: string;
@@ -125,12 +139,23 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
   const [success, setSuccess] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Data state
-  const [patients, setPatients] = useState<Patient[]>([]);
-  const [partnerClubs, setPartnerClubs] = useState<PartnerClub[]>([]);
-  const [appointments, setAppointments] = useState<any[]>([]);
-  const [treatments, setTreatments] = useState<any[]>([]);
-  const [mutuelleBillingIds, setMutuelleBillingIds] = useState<Set<string>>(new Set());
+  // Data state (hydrated synchronously from SWR cache when warm)
+  const [patients, setPatients] = useState<Patient[]>(
+    () => (getCachedClinicDataset<Patient[]>('patients') || []) as Patient[]
+  );
+  const [partnerClubs, setPartnerClubs] = useState<PartnerClub[]>(() => {
+    const cachedPatients = getCachedClinicDataset<Patient[]>('patients') || [];
+    return cachedPatients.length > 0 ? mergePartnerClubsWithPatients([], cachedPatients) : [];
+  });
+  const [appointments, setAppointments] = useState<any[]>(
+    () => getCachedClinicDataset<any[]>('appointments') || []
+  );
+  const [treatments, setTreatments] = useState<any[]>(
+    () => getCachedClinicDataset<any[]>('treatments') || []
+  );
+  const [mutuelleBillingIds, setMutuelleBillingIds] = useState<Set<string>>(() =>
+    computeMutuelleBillingIds(getCachedClinicDataset<any[]>('billings'))
+  );
 
   // Search & Filter states
   const [searchQuery, setSearchQuery] = useState('');
@@ -168,7 +193,9 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
 
   // New Pathology Modal state (for returning / existing patients)
   const [patientForNewPathology, setPatientForNewPathology] = useState<Patient | null>(null);
-  const [therapists, setTherapists] = useState<any[]>([]);
+  const [therapists, setTherapists] = useState<any[]>(
+    () => getCachedClinicDataset<any[]>('therapists') || []
+  );
   const [availableMotifs, setAvailableMotifs] = useState<string[]>(STANDARD_MOTIFS);
 
   // Manage Partner Clubs Modal state
@@ -352,16 +379,7 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
   }, []);
 
   const applyBillingsMutuelleIds = (billData: any[]) => {
-    const mutIds = new Set<string>();
-    for (const b of billData || []) {
-      if (
-        b?.patient_id &&
-        (b.type_paiement === 'Mutuelle' || b.type_paiement === 'Tiers-payant')
-      ) {
-        mutIds.add(b.patient_id);
-      }
-    }
-    setMutuelleBillingIds(mutIds);
+    setMutuelleBillingIds(computeMutuelleBillingIds(billData));
   };
 
   const fetchPatients = async (forceRefresh = false) => {
@@ -373,7 +391,33 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
     setError(null);
 
     try {
-      const [patRes, appRes, treatRes, billRes, therRes, motifsRes] = await Promise.all([
+      // Non-blocking secondary fetches used only in NewPathologyModal
+      void fetchClinicTherapistsSWR({
+        forceRefresh,
+        onRevalidate: (fresh) => setTherapists(fresh || []),
+      })
+        .then((res) => {
+          if (res?.data) setTherapists(res.data);
+        })
+        .catch(() => {});
+
+      void fetchClinicMotifsSWR({
+        forceRefresh,
+        onRevalidate: (fresh) =>
+          setAvailableMotifs(
+            Array.from(new Set([...STANDARD_MOTIFS, ...(fresh || []).map((m) => m.nom)]))
+          ),
+      })
+        .then((res) => {
+          if (res?.data) {
+            setAvailableMotifs(
+              Array.from(new Set([...STANDARD_MOTIFS, ...res.data.map((m) => m.nom)]))
+            );
+          }
+        })
+        .catch(() => {});
+
+      const [patRes, appRes, treatRes, billRes, adminClubs] = await Promise.all([
         fetchClinicPatientsSWR({
           forceRefresh,
           onRevalidate: (fresh) => {
@@ -394,33 +438,22 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
           forceRefresh,
           onRevalidate: (fresh) => applyBillingsMutuelleIds(fresh || []),
         }),
-        fetchClinicTherapistsSWR({
-          forceRefresh,
-          onRevalidate: (fresh) => setTherapists(fresh || []),
-        }),
-        fetchClinicMotifsSWR({
-          forceRefresh,
-          onRevalidate: (fresh) =>
-            setAvailableMotifs(
-              Array.from(new Set([...STANDARD_MOTIFS, ...(fresh || []).map((m) => m.nom)]))
-            ),
-        }),
+        fetchAdminPartnerClubs(supabase),
       ]);
 
       const loadedPatients = (patRes.data || []) as Patient[];
-      setPatients(loadedPatients);
-      setAppointments(appRes.data || []);
-      setTreatments(treatRes.data || []);
-      applyBillingsMutuelleIds(billRes.data || []);
-      if (therRes.data) setTherapists(therRes.data);
-      if (motifsRes.data) {
-        setAvailableMotifs(
-          Array.from(new Set([...STANDARD_MOTIFS, ...motifsRes.data.map((m) => m.nom)]))
-        );
+      const loadedAppointments = appRes.data || [];
+      const loadedTreatments = treatRes.data || [];
+      const loadedBillings = billRes.data || [];
+
+      setPatients((prev) => (prev === loadedPatients ? prev : loadedPatients));
+      setAppointments((prev) => (prev === loadedAppointments ? prev : loadedAppointments));
+      setTreatments((prev) => (prev === loadedTreatments ? prev : loadedTreatments));
+      if (!billRes.fromCache || mutuelleBillingIds.size === 0) {
+        applyBillingsMutuelleIds(loadedBillings);
       }
 
-      const clubsList = await fetchPartnerClubs(supabase, loadedPatients);
-      setPartnerClubs(clubsList);
+      setPartnerClubs(mergePartnerClubsWithPatients(adminClubs, loadedPatients));
     } catch (err: any) {
       setError(`Erreur lors du chargement : ${err.message}`);
     } finally {
@@ -584,13 +617,15 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
     }
   };
 
-  const handleImportCSV = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImportCSV = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     setImportLoading(true);
     setError(null);
     setSuccess(null);
+
+    const Papa = (await import('papaparse')).default;
 
     Papa.parse(file, {
       header: true,
@@ -959,61 +994,201 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
     }
   };
 
-  const getPatientAlertBadge = (patientItem: Patient) => {
-    const pAppts = appointments.filter((a) => a.patient_id === patientItem.id);
-    const summary = getActivePathologySummary(patientItem, pAppts, treatments);
-    const completedAppts = summary.activePerformedAppointments;
+  // Pre-index appointments and treatments by patient_id + compute mutuelle, pathology, alert badge, and EVA score once per dataset change (O(P + A + T))
+  const appointmentsByPatientId = useMemo(() => {
+    const map = new Map<string, any[]>();
+    for (const a of appointments) {
+      if (!a?.patient_id) continue;
+      let arr = map.get(a.patient_id);
+      if (!arr) {
+        arr = [];
+        map.set(a.patient_id, arr);
+      }
+      arr.push(a);
+    }
+    return map;
+  }, [appointments]);
 
+  const treatmentsByPatientId = useMemo(() => {
+    const map = new Map<string, any[]>();
+    for (const t of treatments) {
+      if (!t?.patient_id) continue;
+      let arr = map.get(t.patient_id);
+      if (!arr) {
+        arr = [];
+        map.set(t.patient_id, arr);
+      }
+      arr.push(t);
+    }
+    return map;
+  }, [treatments]);
+
+  const patientComputedMap = useMemo(() => {
     const nowLocalDate = getMoroccoNow();
-    const upcomingAppts = pAppts.filter((a) => {
-      if (a.statut === 'Annulé') return false;
-      const apptDate = parseClinicDate(a.date_heure);
-      return apptDate >= nowLocalDate;
-    });
+    const nowLocalMs = nowLocalDate.getTime();
+    const todayStr = getMoroccoTodayStr();
+    const yesterdayDate = new Date(nowLocalDate);
+    yesterdayDate.setDate(yesterdayDate.getDate() - 1);
+    const yesterdayStr = `${yesterdayDate.getFullYear()}-${String(
+      yesterdayDate.getMonth() + 1
+    ).padStart(2, '0')}-${String(yesterdayDate.getDate()).padStart(2, '0')}`;
 
-    const completedCount = summary.activePerformedCount;
-    const hasUpcoming = upcomingAppts.length > 0;
-
-    let lastApptDate: Date | null = null;
-    if (completedAppts.length > 0) {
-      const sortedCompleted = [...completedAppts].sort(
-        (a, b) => parseClinicDate(b.date_heure).getTime() - parseClinicDate(a.date_heure).getTime()
-      );
-      lastApptDate = parseClinicDate(sortedCompleted[0].date_heure);
-    } else if (summary.activeAppointments.length > 0) {
-      const pastAppts = summary.activeAppointments.filter(
-        (a) => a.statut !== 'Annulé' && parseClinicDate(a.date_heure) < nowLocalDate
-      );
-      if (pastAppts.length > 0) {
-        const sortedPast = [...pastAppts].sort(
-          (a, b) => parseClinicDate(b.date_heure).getTime() - parseClinicDate(a.date_heure).getTime()
-        );
-        lastApptDate = parseClinicDate(sortedPast[0].date_heure);
+    const map = new Map<
+      string,
+      {
+        mutInfo: ReturnType<typeof parsePatientMutuelle>;
+        pathoSummary: ReturnType<typeof getActivePathologySummary>;
+        alertBadge: { text: string; tooltip: string; className: string } | null;
+        evaSummary: {
+          score: number;
+          dateStr: string;
+          noteStr: string;
+          timeLabel: string;
+          colorCls: string;
+        } | null;
+        searchNom: string;
+        searchRev: string;
+        searchTel: string;
+        searchCin: string;
+        searchEpisodesLower: string[];
+        createdLabel: string;
       }
-    }
+    >();
 
-    const prescribed = summary.activePrescribedCount;
+    for (const patientItem of patients) {
+      const pAppts = appointmentsByPatientId.get(patientItem.id) || [];
+      const pTreats = treatmentsByPatientId.get(patientItem.id) || [];
+      const mutInfo = parsePatientMutuelle(patientItem, mutuelleBillingIds);
+      const pathoSummary = getActivePathologySummary(patientItem, pAppts, pTreats);
+      const completedAppts = pathoSummary.activePerformedAppointments;
+      const completedCount = pathoSummary.activePerformedCount;
 
-    if (prescribed > 0 && completedCount < prescribed && !hasUpcoming) {
-      return {
-        text: `Incomplet (${completedCount}/${prescribed})`,
-        tooltip: `${completedCount} séance(s) sur ${prescribed} réalisées (${summary.activePathologyName}), sans prochain RDV`,
-        className: 'bg-amber-50 text-amber-700 border-amber-200',
-      };
-    } else if (lastApptDate && !hasUpcoming) {
-      const diffMs = nowLocalDate.getTime() - lastApptDate.getTime();
-      const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-      if (diffDays >= 14) {
-        return {
-          text: `Inactif (${diffDays}j)`,
-          tooltip: `Aucune séance depuis ${diffDays} jours, sans prochain RDV`,
-          className: 'bg-rose-50 text-rose-700 border-rose-200',
+      let hasUpcoming = false;
+      for (const a of pAppts) {
+        if (a.statut === 'Annulé') continue;
+        if (parseClinicDate(a.date_heure).getTime() >= nowLocalMs) {
+          hasUpcoming = true;
+          break;
+        }
+      }
+
+      let lastApptTime: number | null = null;
+      if (completedAppts.length > 0) {
+        for (const ca of completedAppts) {
+          const ts = parseClinicDate(ca.date_heure).getTime();
+          if (lastApptTime === null || ts > lastApptTime) lastApptTime = ts;
+        }
+      } else if (pathoSummary.activeAppointments.length > 0) {
+        for (const aa of pathoSummary.activeAppointments) {
+          if (aa.statut === 'Annulé') continue;
+          const ts = parseClinicDate(aa.date_heure).getTime();
+          if (ts < nowLocalMs && (lastApptTime === null || ts > lastApptTime)) {
+            lastApptTime = ts;
+          }
+        }
+      }
+
+      const prescribed = summaryPrescribed(pathoSummary);
+      let alertBadge: { text: string; tooltip: string; className: string } | null = null;
+      if (prescribed > 0 && completedCount < prescribed && !hasUpcoming) {
+        alertBadge = {
+          text: `Incomplet (${completedCount}/${prescribed})`,
+          tooltip: `${completedCount} séance(s) sur ${prescribed} réalisées (${pathoSummary.activePathologyName}), sans prochain RDV`,
+          className: 'bg-amber-50 text-amber-700 border-amber-200',
         };
+      } else if (lastApptTime !== null && !hasUpcoming) {
+        const diffDays = Math.floor((nowLocalMs - lastApptTime) / 86_400_000);
+        if (diffDays >= 14) {
+          alertBadge = {
+            text: `Inactif (${diffDays}j)`,
+            tooltip: `Aucune séance depuis ${diffDays} jours, sans prochain RDV`,
+            className: 'bg-rose-50 text-rose-700 border-rose-200',
+          };
+        }
       }
+
+      // Precompute EVA badge
+      let evaSummary: {
+        score: number;
+        dateStr: string;
+        noteStr: string;
+        timeLabel: string;
+        colorCls: string;
+      } | null = null;
+      const fus = (patientItem as any).follow_up_status;
+      let score: number | null = null;
+      let dateStr = '';
+      let noteStr = '';
+      if (fus && String(fus).startsWith('PAIN:')) {
+        const parts = String(fus).replace('PAIN:', '').split('|');
+        score = parseInt(parts[0], 10);
+        dateStr = parts[1] || '';
+        noteStr = parts[2] || '';
+      } else if ((patientItem as any).notes_antecedents) {
+        try {
+          const rawNotes = (patientItem as any).notes_antecedents;
+          const parsed =
+            typeof rawNotes === 'string'
+              ? rawNotes.trim().startsWith('{')
+                ? JSON.parse(rawNotes)
+                : null
+              : rawNotes;
+          if (parsed && Array.isArray(parsed.painLogs) && parsed.painLogs.length > 0) {
+            score = Number(parsed.painLogs[0].score);
+            dateStr = parsed.painLogs[0].date?.split('T')[0] || '';
+            noteStr = parsed.painLogs[0].note || '';
+          }
+        } catch {}
+      }
+      if (score !== null && !isNaN(score)) {
+        const timeLabel =
+          dateStr === todayStr
+            ? "Aujourd'hui"
+            : dateStr === yesterdayStr
+            ? 'Hier'
+            : dateStr
+            ? new Date(dateStr).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })
+            : '';
+        const colorCls =
+          score <= 2
+            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+            : score <= 4
+            ? 'bg-lime-50 text-lime-700 border-lime-200'
+            : score <= 6
+            ? 'bg-amber-50 text-amber-700 border-amber-200'
+            : score <= 8
+            ? 'bg-orange-50 text-orange-700 border-orange-200'
+            : 'bg-rose-50 text-rose-700 border-rose-200';
+        evaSummary = { score, dateStr, noteStr, timeLabel, colorCls };
+      }
+
+      map.set(patientItem.id, {
+        mutInfo,
+        pathoSummary,
+        alertBadge,
+        evaSummary,
+        searchNom: (patientItem.prenom
+          ? `${patientItem.nom || ''} ${patientItem.prenom}`
+          : patientItem.nom || ''
+        ).toLowerCase(),
+        searchRev: `${patientItem.prenom || ''} ${patientItem.nom || ''}`.toLowerCase(),
+        searchTel: (patientItem.telephone || '').toLowerCase(),
+        searchCin: (patientItem.cin || '').toLowerCase(),
+        searchEpisodesLower: pathoSummary.episodes.map((ep) => ep.motif.toLowerCase()),
+        createdLabel: new Date(patientItem.created_at).toLocaleDateString('fr-FR', {
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric',
+        }),
+      });
     }
 
-    return null;
-  };
+    return map;
+  }, [patients, appointmentsByPatientId, treatmentsByPatientId, mutuelleBillingIds]);
+
+  function summaryPrescribed(s: ReturnType<typeof getActivePathologySummary>) {
+    return s.activePrescribedCount;
+  }
 
   // Counts for Mutuelle & Club filter pills
   const statsCounts = useMemo(() => {
@@ -1027,7 +1202,8 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
     }
 
     for (const p of patients) {
-      const info = parsePatientMutuelle(p, mutuelleBillingIds);
+      const info =
+        patientComputedMap.get(p.id)?.mutInfo || parsePatientMutuelle(p, mutuelleBillingIds);
       if (info.isMutualiste) {
         mutualistes++;
       } else {
@@ -1047,76 +1223,82 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
       particuliers: patients.length - clubAthletes,
       perClub,
     };
-  }, [patients, mutuelleBillingIds, partnerClubs]);
+  }, [patients, patientComputedMap, mutuelleBillingIds, partnerClubs]);
 
-  const filteredPatients = patients.filter((p) => {
-    const nomStr = (p.prenom ? `${p.nom || ''} ${p.prenom}` : p.nom || '').toLowerCase();
-    const revStr = `${p.prenom || ''} ${p.nom || ''}`.toLowerCase();
-    const telStr = (p.telephone || '').toLowerCase();
-    const cinStr = (p.cin || '').toLowerCase();
+  const filteredPatients = useMemo(() => {
     const queryStr = searchQuery.trim().toLowerCase();
+    const orgFilterLow = organismeFilter.toLowerCase();
+    const targetClub = clubFilter.startsWith('club:')
+      ? clubFilter.slice('club:'.length).toLowerCase()
+      : '';
+    const pathoNeedle = searchPathologie.trim().toLowerCase();
 
-    const mutInfo = parsePatientMutuelle(p, mutuelleBillingIds);
+    return patients.filter((p) => {
+      const comp = patientComputedMap.get(p.id);
+      const mutInfo = comp?.mutInfo || parsePatientMutuelle(p, mutuelleBillingIds);
 
-    const matchQuery =
-      !queryStr ||
-      nomStr.includes(queryStr) ||
-      revStr.includes(queryStr) ||
-      telStr.includes(queryStr) ||
-      cinStr.includes(queryStr) ||
-      (mutInfo.organisme && mutInfo.organisme.toLowerCase().includes(queryStr)) ||
-      (mutInfo.club && mutInfo.club.toLowerCase().includes(queryStr));
+      if (queryStr) {
+        const nomStr = comp?.searchNom || '';
+        const revStr = comp?.searchRev || '';
+        const telStr = comp?.searchTel || '';
+        const cinStr = comp?.searchCin || '';
+        const matchQuery =
+          nomStr.includes(queryStr) ||
+          revStr.includes(queryStr) ||
+          telStr.includes(queryStr) ||
+          cinStr.includes(queryStr) ||
+          (mutInfo.organisme && mutInfo.organisme.toLowerCase().includes(queryStr)) ||
+          (mutInfo.club && mutInfo.club.toLowerCase().includes(queryStr));
+        if (!matchQuery) return false;
+      }
 
-    const matchMutuelle =
-      mutuelleFilter === 'all'
-        ? true
-        : mutuelleFilter === 'mutualiste'
-        ? mutInfo.isMutualiste
-        : !mutInfo.isMutualiste;
+      if (mutuelleFilter === 'mutualiste' && !mutInfo.isMutualiste) return false;
+      if (mutuelleFilter === 'non_mutualiste' && mutInfo.isMutualiste) return false;
 
-    const matchOrganisme =
-      organismeFilter === 'all'
-        ? true
-        : mutInfo.isMutualiste &&
-          mutInfo.organisme.toLowerCase() === organismeFilter.toLowerCase();
+      if (
+        organismeFilter !== 'all' &&
+        (!mutInfo.isMutualiste || mutInfo.organisme.toLowerCase() !== orgFilterLow)
+      ) {
+        return false;
+      }
 
-    let matchClub = true;
-    if (clubFilter === 'any_club') {
-      matchClub = Boolean(mutInfo.club);
-    } else if (clubFilter === 'no_club') {
-      matchClub = !mutInfo.club;
-    } else if (clubFilter.startsWith('club:')) {
-      const targetClub = clubFilter.slice('club:'.length).toLowerCase();
-      matchClub = Boolean(mutInfo.club) && mutInfo.club.toLowerCase() === targetClub;
-    }
+      if (clubFilter === 'any_club' && !mutInfo.club) return false;
+      if (clubFilter === 'no_club' && mutInfo.club) return false;
+      if (targetClub && (!mutInfo.club || mutInfo.club.toLowerCase() !== targetClub)) {
+        return false;
+      }
 
-    const matchDate = searchDateNaissance ? p.date_naissance === searchDateNaissance : true;
-    const matchTel = searchTelephone ? Boolean(p.telephone?.includes(searchTelephone)) : true;
-    const matchPatho = searchPathologie
-      ? (() => {
-          const needle = searchPathologie.toLowerCase();
-          if (p.pathologie?.toLowerCase().includes(needle)) return true;
-          const episodes = resolvePatientPathologies(
-            p,
-            treatments.filter((t) => t.patient_id === p.id)
-          );
-          return episodes.some((ep) => ep.motif.toLowerCase().includes(needle));
-        })()
-      : true;
+      if (searchDateNaissance && p.date_naissance !== searchDateNaissance) return false;
+      if (searchTelephone && !p.telephone?.includes(searchTelephone)) return false;
 
-    return (
-      matchQuery &&
-      matchMutuelle &&
-      matchOrganisme &&
-      matchClub &&
-      matchDate &&
-      matchTel &&
-      matchPatho
-    );
-  });
+      if (pathoNeedle) {
+        const matchDirect = Boolean(p.pathologie?.toLowerCase().includes(pathoNeedle));
+        if (!matchDirect) {
+          const episodesLower = comp?.searchEpisodesLower || [];
+          if (!episodesLower.some((m) => m.includes(pathoNeedle))) return false;
+        }
+      }
 
-  const allFilteredSelected =
-    filteredPatients.length > 0 && filteredPatients.every((p) => selectedPatientIds.has(p.id));
+      return true;
+    });
+  }, [
+    patients,
+    patientComputedMap,
+    mutuelleBillingIds,
+    searchQuery,
+    mutuelleFilter,
+    organismeFilter,
+    clubFilter,
+    searchDateNaissance,
+    searchTelephone,
+    searchPathologie,
+  ]);
+
+  const allFilteredSelected = useMemo(
+    () =>
+      filteredPatients.length > 0 && filteredPatients.every((p) => selectedPatientIds.has(p.id)),
+    [filteredPatients, selectedPatientIds]
+  );
 
   return (
     <div className="space-y-8 max-w-6xl mx-auto">
@@ -1437,7 +1619,7 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
             <Button
               variant="outline"
               size="sm"
-              onClick={fetchPatients}
+              onClick={() => fetchPatients(true)}
               disabled={fetching || importLoading}
               className="gap-2"
             >
@@ -1762,8 +1944,10 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
                         PATIENTS_PAGE_SIZE
                     )
                     .map((patient) => {
-                    const alertBadge = getPatientAlertBadge(patient);
-                    const mutInfo = parsePatientMutuelle(patient, mutuelleBillingIds);
+                    const comp = patientComputedMap.get(patient.id);
+                    const alertBadge = comp?.alertBadge || null;
+                    const mutInfo =
+                      comp?.mutInfo || parsePatientMutuelle(patient, mutuelleBillingIds);
                     const isChecked = selectedPatientIds.has(patient.id);
 
                     return (
@@ -1913,11 +2097,13 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
                         <td className="px-4 py-4">
                           <div className="space-y-1">
                             {(() => {
-                              const pathoSummary = getActivePathologySummary(
-                                patient,
-                                appointments,
-                                treatments
-                              );
+                              const pathoSummary =
+                                comp?.pathoSummary ||
+                                getActivePathologySummary(
+                                  patient,
+                                  appointmentsByPatientId.get(patient.id) || [],
+                                  treatmentsByPatientId.get(patient.id) || []
+                                );
                               const activeName =
                                 pathoSummary.activePathologyName !== 'Non renseigné'
                                   ? pathoSummary.activePathologyName
@@ -1994,71 +2180,25 @@ export function PatientManager({ onSelectPatient }: PatientManagerProps) {
                                 </>
                               );
                             })()}
-                            {(() => {
-                              const fus = (patient as any).follow_up_status;
-                              let score: number | null = null;
-                              let dateStr = '';
-                              let noteStr = '';
-
-                              if (fus && String(fus).startsWith('PAIN:')) {
-                                const parts = String(fus).replace('PAIN:', '').split('|');
-                                score = parseInt(parts[0], 10);
-                                dateStr = parts[1] || '';
-                                noteStr = parts[2] || '';
-                              } else if ((patient as any).notes_antecedents) {
-                                try {
-                                  const parsed = typeof (patient as any).notes_antecedents === 'string'
-                                    ? JSON.parse((patient as any).notes_antecedents)
-                                    : (patient as any).notes_antecedents;
-                                  if (parsed && Array.isArray(parsed.painLogs) && parsed.painLogs.length > 0) {
-                                    score = Number(parsed.painLogs[0].score);
-                                    dateStr = parsed.painLogs[0].date?.split('T')[0] || '';
-                                    noteStr = parsed.painLogs[0].note || '';
-                                  }
-                                } catch {}
-                              }
-
-                              if (score === null || isNaN(score)) return null;
-
-                              const todayStr = getMoroccoTodayStr();
-                              const isToday = dateStr === todayStr;
-                              const isYesterday = (() => {
-                                const y = new Date();
-                                y.setDate(y.getDate() - 1);
-                                return dateStr === y.toISOString().split('T')[0];
-                              })();
-
-                              const timeLabel = isToday ? "Aujourd'hui" : isYesterday ? "Hier" : dateStr ? new Date(dateStr).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' }) : '';
-
-                              const colorCls =
-                                score <= 2
-                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                  : score <= 4
-                                  ? 'bg-lime-50 text-lime-700 border-lime-200'
-                                  : score <= 6
-                                  ? 'bg-amber-50 text-amber-700 border-amber-200'
-                                  : score <= 8
-                                  ? 'bg-orange-50 text-orange-700 border-orange-200'
-                                  : 'bg-rose-50 text-rose-700 border-rose-200';
-
-                              return (
-                                <div
-                                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold border ${colorCls} shadow-2xs`}
-                                  title={`Douleur EVA : ${score}/10 (${dateStr})${noteStr ? ' — ' + noteStr : ''}`}
-                                >
-                                  <span>EVA : {score}/10</span>
-                                  {timeLabel && <span className="opacity-75 font-medium">({timeLabel})</span>}
-                                </div>
-                              );
-                            })()}
+                            {comp?.evaSummary && (
+                              <div
+                                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold border ${comp.evaSummary.colorCls} shadow-2xs`}
+                                title={`Douleur EVA : ${comp.evaSummary.score}/10 (${comp.evaSummary.dateStr})${
+                                  comp.evaSummary.noteStr ? ' — ' + comp.evaSummary.noteStr : ''
+                                }`}
+                              >
+                                <span>EVA : {comp.evaSummary.score}/10</span>
+                                {comp.evaSummary.timeLabel && (
+                                  <span className="opacity-75 font-medium">
+                                    ({comp.evaSummary.timeLabel})
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </div>
                         </td>
                         <td className="px-4 py-4 text-slate-500">
-                          {new Date(patient.created_at).toLocaleDateString('fr-FR', {
-                            day: '2-digit',
-                            month: 'short',
-                            year: 'numeric',
-                          })}
+                          {comp?.createdLabel || ''}
                         </td>
                         <td className="px-4 py-4 text-right" onClick={(e) => e.stopPropagation()}>
                           <div className="inline-flex items-center justify-end gap-1">

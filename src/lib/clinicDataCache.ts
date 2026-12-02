@@ -15,11 +15,13 @@ export type ClinicDomain =
 const PATIENT_CORE_COLS =
   'id, nom, prenom, created_at, pathologie, telephone, email, date_naissance, cin, adresse, nombre_seances, atcd, forfait_seances, has_access, last_follow_up_date, follow_up_status, notes_antecedents';
 
+const PATIENT_LITE_COLS = 'id, nom, prenom, telephone, atcd, created_at';
+
 const APPOINTMENT_CORE_COLS =
   'id, patient_id, therapist_id, date_heure, duree, statut, notes_seance, created_at';
 
 const BILLING_CORE_COLS =
-  'id, patient_id, appointment_id, montant, type_paiement, statut, date_facturation, patients(id, nom, prenom, atcd), appointments(id, date_heure, statut)';
+  'id, patient_id, appointment_id, montant, type_paiement, statut, date_facturation';
 
 const TREATMENT_CORE_COLS =
   'id, patient_id, motif, nombre_seances_prescrites, date_debut, medecin_prescripteur, statut, created_at';
@@ -65,15 +67,54 @@ export function invalidateClinicDatasets(...domains: ClinicDomain[]): void {
   }
 }
 
-export function hasCachedClinicBundle(keys: ('patients' | 'appointments' | 'billings' | 'treatments' | 'expenses')[]): boolean {
+export function hasCachedClinicBundle(
+  keys: ('patients' | 'patients-lite' | 'appointments' | 'billings' | 'treatments' | 'expenses' | 'therapists')[]
+): boolean {
   const map: Record<string, string> = {
     patients: 'clinic:patients:full',
     appointments: 'clinic:appointments:full',
     billings: 'clinic:billings:full',
     treatments: 'clinic:treatments:all',
     expenses: 'clinic:expenses:all',
+    therapists: 'therapists:all',
   };
-  return keys.every((k) => Boolean(getCachedValue(map[k], true)));
+  return keys.every((k) => {
+    if (k === 'patients-lite') {
+      return Boolean(
+        getCachedValue('clinic:patients:full', true) ||
+          getCachedValue('clinic:patients:lite', true)
+      );
+    }
+    return Boolean(getCachedValue(map[k], true));
+  });
+}
+
+export function getCachedClinicDataset<T = any[]>(
+  key:
+    | 'patients'
+    | 'patients-lite'
+    | 'appointments'
+    | 'billings'
+    | 'treatments'
+    | 'expenses'
+    | 'therapists'
+): T | null {
+  if (key === 'patients-lite') {
+    const full = getCachedValue<T>('clinic:patients:full', true);
+    if (full) return full.data;
+    const lite = getCachedValue<T>('clinic:patients:lite', true);
+    return lite ? lite.data : null;
+  }
+  const map: Record<string, string> = {
+    patients: 'clinic:patients:full',
+    appointments: 'clinic:appointments:full',
+    billings: 'clinic:billings:full',
+    treatments: 'clinic:treatments:all',
+    expenses: 'clinic:expenses:all',
+    therapists: 'therapists:all',
+  };
+  const entry = getCachedValue<T>(map[key], true);
+  return entry ? entry.data : null;
 }
 
 export async function fetchClinicPatientsSWR(options?: {
@@ -91,6 +132,39 @@ export async function fetchClinicPatientsSWR(options?: {
       ttlMs: 30_000,
       staleMs: 300_000,
       tags: ['clinic:patients', 'agenda_patients', 'patients_data'],
+      forceRefresh: options?.forceRefresh,
+      onRevalidate: options?.onRevalidate,
+    }
+  );
+}
+
+export async function fetchClinicPatientsLiteSWR(options?: {
+  forceRefresh?: boolean;
+  onRevalidate?: (data: any[]) => void;
+}) {
+  if (!options?.forceRefresh) {
+    const fullCached = getCachedValue<any[]>('clinic:patients:full', true);
+    if (fullCached) {
+      if (fullCached.isStale) {
+        void fetchClinicPatientsSWR({
+          forceRefresh: true,
+          onRevalidate: options?.onRevalidate,
+        }).catch(() => {});
+      }
+      return { data: fullCached.data, fromCache: true, isStale: fullCached.isStale };
+    }
+  }
+  return cachedFetchSWR<any[]>(
+    'clinic:patients:lite',
+    () =>
+      fetchAllRows('patients', PATIENT_LITE_COLS, {
+        column: 'created_at',
+        ascending: false,
+      }),
+    {
+      ttlMs: 30_000,
+      staleMs: 300_000,
+      tags: ['clinic:patients', 'patients_data'],
       forceRefresh: options?.forceRefresh,
       onRevalidate: options?.onRevalidate,
     }
@@ -223,3 +297,69 @@ export async function fetchClinicMotifsSWR(options?: {
     }
   );
 }
+
+/**
+ * Warms core SWR datasets in parallel for the routes the current staff member is authorized to visit.
+ * Existing fresh cache entries and in-flight requests are automatically deduplicated.
+ */
+export async function prefetchClinicCoreDatasets(
+  authorizedRoutes: string[]
+): Promise<void> {
+  const allowed = new Set(authorizedRoutes || []);
+  const tasks: Promise<unknown>[] = [];
+
+  const needsFullPatients =
+    allowed.has('dashboard') || allowed.has('patients') || allowed.has('agenda');
+  const needsLitePatients = allowed.has('finance') && !needsFullPatients;
+
+  if (needsFullPatients) {
+    tasks.push(fetchClinicPatientsSWR().catch(() => {}));
+  } else if (needsLitePatients) {
+    tasks.push(fetchClinicPatientsLiteSWR().catch(() => {}));
+  }
+
+  if (
+    allowed.has('dashboard') ||
+    allowed.has('patients') ||
+    allowed.has('finance') ||
+    allowed.has('agenda')
+  ) {
+    tasks.push(fetchClinicAppointmentsSWR().catch(() => {}));
+  }
+
+  if (allowed.has('dashboard') || allowed.has('patients') || allowed.has('agenda')) {
+    tasks.push(fetchClinicTreatmentsSWR().catch(() => {}));
+  }
+
+  if (allowed.has('dashboard') || allowed.has('finance') || allowed.has('patients')) {
+    tasks.push(fetchClinicBillingsSWR().catch(() => {}));
+    tasks.push(
+      import('./mutuelleUtils')
+        .then(({ fetchAdminPartnerClubs }) => fetchAdminPartnerClubs(supabase))
+        .catch(() => {})
+    );
+  }
+
+  if (allowed.has('finance')) {
+    tasks.push(fetchClinicExpensesSWR().catch(() => {}));
+    tasks.push(
+      import('./documentTemplates')
+        .then(({ fetchDocumentTemplates, fetchCustomInvoiceRefs }) =>
+          Promise.all([
+            fetchDocumentTemplates(supabase),
+            fetchCustomInvoiceRefs(supabase),
+          ])
+        )
+        .catch(() => {})
+    );
+  }
+
+  if (allowed.has('dashboard') || allowed.has('agenda')) {
+    tasks.push(fetchClinicTherapistsSWR().catch(() => {}));
+  }
+
+  if (tasks.length > 0) {
+    await Promise.allSettled(tasks);
+  }
+}
+

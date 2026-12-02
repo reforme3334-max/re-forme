@@ -169,12 +169,10 @@ export function serializeAtcdWithClubOnly(patient: any, newClub: string): string
 }
 
 /**
- * Loads all partner sports clubs saved in Supabase (from admin profile registry)
- * merged with any club names already assigned on patient records.
+ * Loads partner clubs configured in admin profiles (parallelizable inside Promise.all).
  */
-export async function fetchPartnerClubs(
-  supabaseClient: SupabaseClient,
-  patientsList: any[] = []
+export async function fetchAdminPartnerClubs(
+  supabaseClient: SupabaseClient
 ): Promise<PartnerClub[]> {
   const clubMap = new Map<string, PartnerClub>();
 
@@ -229,7 +227,23 @@ export async function fetchPartnerClubs(
     console.warn('Could not load partner clubs from profiles:', err);
   }
 
-  // Merge any club names found directly on patients
+  return Array.from(clubMap.values()).sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+}
+
+/**
+ * Synchronously merges admin-configured clubs with any club tags present on patient records.
+ */
+export function mergePartnerClubsWithPatients(
+  baseClubs: PartnerClub[],
+  patientsList: any[] = []
+): PartnerClub[] {
+  const clubMap = new Map<string, PartnerClub>();
+  for (const club of baseClubs || []) {
+    if (club?.name) {
+      clubMap.set(club.name.trim().toLowerCase(), club);
+    }
+  }
+
   for (const p of patientsList || []) {
     const info = parsePatientMutuelle(p);
     if (info.club) {
@@ -246,6 +260,18 @@ export async function fetchPartnerClubs(
   }
 
   return Array.from(clubMap.values()).sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+}
+
+/**
+ * Loads all partner sports clubs saved in Supabase (from admin profile registry)
+ * merged with any club names already assigned on patient records.
+ */
+export async function fetchPartnerClubs(
+  supabaseClient: SupabaseClient,
+  patientsList: any[] = []
+): Promise<PartnerClub[]> {
+  const baseClubs = await fetchAdminPartnerClubs(supabaseClient);
+  return mergePartnerClubsWithPatients(baseClubs, patientsList);
 }
 
 /**

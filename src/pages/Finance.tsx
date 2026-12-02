@@ -50,8 +50,9 @@ import {
 import {
   fetchClinicBillingsSWR,
   fetchClinicExpensesSWR,
-  fetchClinicPatientsSWR,
+  fetchClinicPatientsLiteSWR,
   fetchClinicAppointmentsSWR,
+  getCachedClinicDataset,
   hasCachedClinicBundle,
   invalidateClinicDatasets,
 } from '../lib/clinicDataCache';
@@ -59,7 +60,8 @@ import {
   SPORTS_DISCIPLINES,
   PartnerClub,
   parsePatientMutuelle,
-  fetchPartnerClubs,
+  fetchAdminPartnerClubs,
+  mergePartnerClubsWithPatients,
   upsertPartnerClub,
 } from '../lib/mutuelleUtils';
 import {
@@ -82,13 +84,25 @@ import {
 
 export function Finance() {
   const [activeTab, setActiveTab] = useState<'recettes' | 'impayer' | 'clubs' | 'depenses'>('recettes');
-  const [billings, setBillings] = useState<any[]>([]);
-  const [unpaidBillings, setUnpaidBillings] = useState<any[]>([]);
-  const [expenses, setExpenses] = useState<any[]>([]);
-  const [patientsList, setPatientsList] = useState<any[]>([]);
-  const [appointmentsList, setAppointmentsList] = useState<any[]>([]);
-  const [partnerClubs, setPartnerClubs] = useState<PartnerClub[]>([]);
-  const [loading, setLoading] = useState(() => !hasCachedClinicBundle(['billings', 'expenses', 'patients', 'appointments']));
+  const [rawBillings, setRawBillings] = useState<any[]>(
+    () => getCachedClinicDataset<any[]>('billings') || []
+  );
+  const [expenses, setExpenses] = useState<any[]>(() =>
+    (getCachedClinicDataset<any[]>('expenses') || []).map((e: any) => ({
+      ...e,
+      amount: roundMoney(e.amount),
+    }))
+  );
+  const [patientsList, setPatientsList] = useState<any[]>(
+    () => getCachedClinicDataset<any[]>('patients-lite') || []
+  );
+  const [appointmentsList, setAppointmentsList] = useState<any[]>(
+    () => getCachedClinicDataset<any[]>('appointments') || []
+  );
+  const [adminPartnerClubs, setAdminPartnerClubs] = useState<PartnerClub[]>([]);
+  const [loading, setLoading] = useState(
+    () => !hasCachedClinicBundle(['billings', 'expenses', 'patients-lite', 'appointments'])
+  );
   const [userProfile, setUserProfile] = useState<any>(() => {
     const snap = getCachedAuthSnapshot();
     if (!snap) return null;
@@ -190,7 +204,7 @@ export function Finance() {
   };
 
   const fetchFinancialData = async (forceRefresh = false) => {
-    const warm = hasCachedClinicBundle(['billings', 'expenses', 'patients', 'appointments']);
+    const warm = hasCachedClinicBundle(['billings', 'expenses', 'patients-lite', 'appointments']);
     if (!warm && !forceRefresh) {
       setLoading(true);
     }
@@ -221,58 +235,51 @@ export function Finance() {
         return rawProfile;
       });
 
-      const applyBillingsState = (rawBills: any[], appts: any[]) => {
-        const cleanBills = sanitizeBillings(rawBills || [], appts || []);
-        setBillings(cleanBills.filter((b) => isPaidBillingStatus(b.statut)));
-        setUnpaidBillings(cleanBills.filter((b) => isUnpaidBillingStatus(b.statut)));
-      };
-
-      const [billRes, expRes, patRes, appRes, loadedTemplates, loadedRefs] =
+      const [billRes, expRes, patRes, appRes, loadedAdminClubs, loadedTemplates, loadedRefs] =
         await Promise.all([
           fetchClinicBillingsSWR({
             forceRefresh,
-            onRevalidate: (fresh) => applyBillingsState(fresh, appointmentsList),
+            onRevalidate: (fresh) => setRawBillings(fresh || []),
           }),
           fetchClinicExpensesSWR({
             forceRefresh,
             onRevalidate: (fresh) =>
               setExpenses((fresh || []).map((e: any) => ({ ...e, amount: roundMoney(e.amount) }))),
           }),
-          fetchClinicPatientsSWR({
+          fetchClinicPatientsLiteSWR({
             forceRefresh,
-            onRevalidate: (fresh) => {
-              setPatientsList(fresh || []);
-              void fetchPartnerClubs(supabase, fresh || []).then(setPartnerClubs);
-            },
+            onRevalidate: (fresh) => setPatientsList(fresh || []),
           }),
           fetchClinicAppointmentsSWR({
             forceRefresh,
             onRevalidate: (fresh) => setAppointmentsList(fresh || []),
           }),
+          fetchAdminPartnerClubs(supabase),
           fetchDocumentTemplates(supabase),
           fetchCustomInvoiceRefs(supabase),
           sessionPromise,
         ]);
 
-      setDocTemplates(loadedTemplates);
-      setCustomInvoiceRefs(loadedRefs);
+      setDocTemplates((prev) => (prev === loadedTemplates ? prev : loadedTemplates));
+      setCustomInvoiceRefs((prev) => (prev === loadedRefs ? prev : loadedRefs));
+      setAdminPartnerClubs(loadedAdminClubs);
 
       const safePatients = patRes.data || [];
       const safeAppointments = appRes.data || [];
-      setPatientsList(safePatients);
-      setAppointmentsList(safeAppointments);
+      const safeBillings = billRes.data || [];
+      const safeExpenses = expRes.data || [];
 
-      const loadedClubs = await fetchPartnerClubs(supabase, safePatients);
-      setPartnerClubs(loadedClubs);
-
-      applyBillingsState(billRes.data || [], safeAppointments);
-
-      setExpenses(
-        (expRes.data || []).map((e: any) => ({
-          ...e,
-          amount: roundMoney(e.amount),
-        }))
-      );
+      setPatientsList((prev) => (prev === safePatients ? prev : safePatients));
+      setAppointmentsList((prev) => (prev === safeAppointments ? prev : safeAppointments));
+      setRawBillings((prev) => (prev === safeBillings ? prev : safeBillings));
+      if (!expRes.fromCache || expenses.length !== safeExpenses.length) {
+        setExpenses(
+          safeExpenses.map((e: any) => ({
+            ...e,
+            amount: roundMoney(e.amount),
+          }))
+        );
+      }
     } catch (err) {
       console.error('Error fetching financial data:', err);
     } finally {
@@ -288,7 +295,32 @@ export function Finance() {
     return userProfile.permissions?.includes(permission);
   };
 
-  // Map patient_id -> patient record & club name
+  // Partner clubs merged synchronously with patientsList
+  const partnerClubs = useMemo(
+    () => mergePartnerClubsWithPatients(adminPartnerClubs, patientsList),
+    [adminPartnerClubs, patientsList]
+  );
+
+  // Map appointment_id -> appointment record & patient_id -> patient record
+  const appointmentsByIdMap = useMemo(() => {
+    const map = new Map<string, any>();
+    for (const a of appointmentsList) {
+      if (a?.id) map.set(a.id, a);
+    }
+    return map;
+  }, [appointmentsList]);
+
+  const { billings, unpaidBillings } = useMemo(() => {
+    const cleanBills = sanitizeBillings(rawBillings || [], appointmentsList || []);
+    const paid: any[] = [];
+    const unpaid: any[] = [];
+    for (const b of cleanBills) {
+      if (isPaidBillingStatus(b.statut)) paid.push(b);
+      else if (isUnpaidBillingStatus(b.statut)) unpaid.push(b);
+    }
+    return { billings: paid, unpaidBillings: unpaid };
+  }, [rawBillings, appointmentsList]);
+
   const patientsByIdMap = useMemo(() => {
     const map = new Map<string, any>();
     for (const p of patientsList) {
@@ -348,31 +380,75 @@ export function Finance() {
     return true;
   };
 
-  // Calculate metrics based on centralized dateRange
-  const dateRange = getDateRange(dateFilter, customDate, selectedMonths, customDayRange);
+  // Memoized date range + filtered datasets & KPI totals
+  const dateRange = useMemo(
+    () => getDateRange(dateFilter, customDate, selectedMonths, customDayRange),
+    [dateFilter, customDate, selectedMonths, customDayRange]
+  );
   const filterLabel = dateRange.label;
 
-  const filteredBillingsAll = billings.filter((b) => isDateInRange(getBillDate(b), dateRange));
-  const filteredBillings = filteredBillingsAll.filter(matchesClubTableFilter);
-  const filteredExpenses = expenses.filter((e) => isDateInRange(e.date, dateRange));
-  const filteredUnpaidPeriodAll = unpaidBillings.filter((b) =>
-    isDateInRange(getBillDate(b), dateRange)
-  );
-  const baseUnpaidForTable =
-    unpaidScope === 'period' && dateFilter !== 'all' ? filteredUnpaidPeriodAll : unpaidBillings;
-  const displayedUnpaid = baseUnpaidForTable.filter(matchesClubTableFilter);
+  const {
+    filteredBillingsAll,
+    filteredExpenses,
+    filteredUnpaidPeriodAll,
+    totalRecettes,
+    totalDepenses,
+    caNet,
+    totalTransactions,
+    totalUnpaidGlobal,
+    totalUnpaidPeriod,
+  } = useMemo(() => {
+    const paidInPeriod = billings.filter((b) =>
+      isDateInRange(getBillDate(b, appointmentsByIdMap), dateRange)
+    );
+    const expInPeriod = expenses.filter((e) => isDateInRange(e.date, dateRange));
+    const unpaidInPeriod = unpaidBillings.filter((b) =>
+      isDateInRange(getBillDate(b, appointmentsByIdMap), dateRange)
+    );
 
-  const totalRecettes = sumMoney(filteredBillingsAll, (b) => b.montant);
-  const displayedRecettesTotal = sumMoney(filteredBillings, (b) => b.montant);
-  const totalDepenses = sumMoney(filteredExpenses, (e) => e.amount);
-  const caNet = roundMoney(totalRecettes - totalDepenses);
-  const totalTransactions = filteredBillingsAll.length;
+    const rec = sumMoney(paidInPeriod, (b) => b.montant);
+    const dep = sumMoney(expInPeriod, (e) => e.amount);
 
-  const totalUnpaidGlobal = sumMoney(unpaidBillings, (b) => b.montant);
-  const totalUnpaidPeriod = sumMoney(filteredUnpaidPeriodAll, (b) => b.montant);
-  const displayedUnpaidTotal = sumMoney(displayedUnpaid, (b) => b.montant);
+    return {
+      filteredBillingsAll: paidInPeriod,
+      filteredExpenses: expInPeriod,
+      filteredUnpaidPeriodAll: unpaidInPeriod,
+      totalRecettes: rec,
+      totalDepenses: dep,
+      caNet: roundMoney(rec - dep),
+      totalTransactions: paidInPeriod.length,
+      totalUnpaidGlobal: sumMoney(unpaidBillings, (b) => b.montant),
+      totalUnpaidPeriod: sumMoney(unpaidInPeriod, (b) => b.montant),
+    };
+  }, [billings, expenses, unpaidBillings, appointmentsByIdMap, dateRange]);
 
-  // Accounting breakdown per Partner Sports Club
+  const {
+    filteredBillings,
+    displayedUnpaid,
+    displayedRecettesTotal,
+    displayedUnpaidTotal,
+  } = useMemo(() => {
+    const baseUnpaid =
+      unpaidScope === 'period' && dateFilter !== 'all' ? filteredUnpaidPeriodAll : unpaidBillings;
+    const paidFiltered = filteredBillingsAll.filter(matchesClubTableFilter);
+    const unpaidFiltered = baseUnpaid.filter(matchesClubTableFilter);
+    return {
+      filteredBillings: paidFiltered,
+      displayedUnpaid: unpaidFiltered,
+      displayedRecettesTotal: sumMoney(paidFiltered, (b) => b.montant),
+      displayedUnpaidTotal: sumMoney(unpaidFiltered, (b) => b.montant),
+    };
+  }, [
+    filteredBillingsAll,
+    filteredUnpaidPeriodAll,
+    unpaidBillings,
+    unpaidScope,
+    dateFilter,
+    clubFilterInTables,
+    patientClubMap,
+  ]);
+
+  // Accounting breakdown per Partner Sports Club in O(P + A + B)
   const clubAccountingStats = useMemo(() => {
     const clubNamesSet = new Set<string>(partnerClubs.map((c) => c.name));
     for (const clubName of patientClubMap.values()) {
@@ -384,6 +460,75 @@ export function Finance() {
       clubMetaMap.set(c.name.toLowerCase(), c);
     }
 
+    const patientsByClubKey = new Map<string, any[]>();
+    for (const p of patientsList) {
+      const clubName = patientClubMap.get(p.id);
+      if (!clubName) continue;
+      const key = clubName.toLowerCase();
+      let list = patientsByClubKey.get(key);
+      if (!list) {
+        list = [];
+        patientsByClubKey.set(key, list);
+      }
+      list.push(p);
+    }
+
+    const periodApptCountByPatientId = new Map<string, number>();
+    const periodApptCountByClubKey = new Map<string, number>();
+    for (const a of appointmentsList) {
+      if (!a?.patient_id || (a.statut !== 'Effectué' && a.statut !== 'Impayé')) continue;
+      const patClub = patientClubMap.get(a.patient_id);
+      if (!patClub) continue;
+      if (!isDateInRange(a.date_heure, dateRange)) continue;
+      periodApptCountByPatientId.set(
+        a.patient_id,
+        (periodApptCountByPatientId.get(a.patient_id) || 0) + 1
+      );
+      const ck = patClub.toLowerCase();
+      periodApptCountByClubKey.set(ck, (periodApptCountByClubKey.get(ck) || 0) + 1);
+    }
+
+    const paidBillsByClubKey = new Map<string, any[]>();
+    const paidCentsByPatientId = new Map<string, number>();
+    for (const b of filteredBillingsAll) {
+      const ck = getBillClub(b).toLowerCase();
+      if (!ck) continue;
+      let list = paidBillsByClubKey.get(ck);
+      if (!list) {
+        list = [];
+        paidBillsByClubKey.set(ck, list);
+      }
+      list.push(b);
+      if (b.patient_id) {
+        const cents = Math.round((roundMoney(b.montant) + Number.EPSILON) * 100);
+        paidCentsByPatientId.set(
+          b.patient_id,
+          (paidCentsByPatientId.get(b.patient_id) || 0) + cents
+        );
+      }
+    }
+
+    const unpaidBillsByClubKey = new Map<string, any[]>();
+    const unpaidBillsByPatientId = new Map<string, any[]>();
+    for (const b of unpaidBillings) {
+      const ck = getBillClub(b).toLowerCase();
+      if (!ck) continue;
+      let list = unpaidBillsByClubKey.get(ck);
+      if (!list) {
+        list = [];
+        unpaidBillsByClubKey.set(ck, list);
+      }
+      list.push(b);
+      if (b.patient_id) {
+        let pList = unpaidBillsByPatientId.get(b.patient_id);
+        if (!pList) {
+          pList = [];
+          unpaidBillsByPatientId.set(b.patient_id, pList);
+        }
+        pList.push(b);
+      }
+    }
+
     const results = Array.from(clubNamesSet).map((clubName) => {
       const clubKey = clubName.toLowerCase();
       const meta = clubMetaMap.get(clubKey) || {
@@ -393,37 +538,17 @@ export function Finance() {
         note: '',
       };
 
-      const clubPatients = patientsList.filter(
-        (p) => (patientClubMap.get(p.id) || '').toLowerCase() === clubKey
-      );
-      const clubPatientIds = new Set(clubPatients.map((p) => p.id));
-
-      const periodAppts = appointmentsList.filter(
-        (a) =>
-          clubPatientIds.has(a.patient_id) &&
-          (a.statut === 'Effectué' || a.statut === 'Impayé') &&
-          isDateInRange(a.date_heure, dateRange)
-      );
-
-      const paidPeriodBills = filteredBillingsAll.filter(
-        (b) => getBillClub(b).toLowerCase() === clubKey
-      );
-
-      const unpaidClubBills = unpaidBillings.filter(
-        (b) => getBillClub(b).toLowerCase() === clubKey
-      );
+      const clubPatients = patientsByClubKey.get(clubKey) || [];
+      const paidPeriodBills = paidBillsByClubKey.get(clubKey) || [];
+      const unpaidClubBills = unpaidBillsByClubKey.get(clubKey) || [];
 
       const totalPaid = sumMoney(paidPeriodBills, (b) => b.montant);
       const totalUnpaid = sumMoney(unpaidClubBills, (b) => b.montant);
 
-      // Per-athlete breakdown inside this club
       const athletes = clubPatients.map((pat) => {
-        const patSessions = periodAppts.filter((a) => a.patient_id === pat.id).length;
-        const patPaid = sumMoney(
-          paidPeriodBills.filter((b) => b.patient_id === pat.id),
-          (b) => b.montant
-        );
-        const patUnpaidBills = unpaidClubBills.filter((b) => b.patient_id === pat.id);
+        const patSessions = periodApptCountByPatientId.get(pat.id) || 0;
+        const patPaid = (paidCentsByPatientId.get(pat.id) || 0) / 100;
+        const patUnpaidBills = unpaidBillsByPatientId.get(pat.id) || [];
         const patUnpaid = sumMoney(patUnpaidBills, (b) => b.montant);
 
         return {
@@ -447,7 +572,7 @@ export function Finance() {
         authEmail: meta.authEmail || '',
         rawClubMeta: meta,
         patientsCount: clubPatients.length,
-        sessionsCount: periodAppts.length,
+        sessionsCount: periodApptCountByClubKey.get(clubKey) || 0,
         totalPaid,
         totalUnpaid,
         unpaidBills: unpaidClubBills,
@@ -479,11 +604,11 @@ export function Finance() {
   const exportToExcel = async () => {
     const XLSX = await import('xlsx');
     const rows: any[] = filteredBillings.map((bill) => {
-      const date = getBillDate(bill);
+      const date = getBillDate(bill, appointmentsByIdMap);
       return {
         Date: date.toLocaleDateString('fr-FR'),
         Référence: getBillingDisplayReference(bill, docTemplates, customInvoiceRefs),
-        Patient: bill.patients ? `${bill.patients.prenom} ${bill.patients.nom}` : 'Client divers',
+        Patient: resolveBillPatient(bill).name,
         'Club Sportif': getBillClub(bill) || 'Particulier',
         'Nature des actes': docTemplates.invoice.defaultActLabel || 'Séance de kinésithérapie',
         'Mode de paiement': bill.type_paiement,
@@ -562,8 +687,8 @@ export function Finance() {
         tarifConvention: parsedClub.data.tarifConvention ?? null,
         note: parsedClub.data.note,
       });
-      const updated = await fetchPartnerClubs(supabase, patientsList);
-      setPartnerClubs(updated);
+      const updated = await fetchAdminPartnerClubs(supabase);
+      setAdminPartnerClubs(updated);
       setIsAddClubModalOpen(false);
       setNewClubData({ name: '', sport: 'Football', tarifConvention: '', note: '' });
       showNotice('success', `Le club « ${cleanName} » a été créé avec succès.`);
@@ -1473,10 +1598,12 @@ export function Finance() {
                             FINANCE_PAGE_SIZE
                         )
                         .map((bill) => {
-                        const date = getBillDate(bill);
-                        const linkedAppt = Array.isArray(bill.appointments)
-                          ? bill.appointments[0]
-                          : bill.appointments;
+                        const date = getBillDate(bill, appointmentsByIdMap);
+                        const linkedAppt =
+                          (bill.appointment_id && appointmentsByIdMap.get(bill.appointment_id)) ||
+                          (Array.isArray(bill.appointments)
+                            ? bill.appointments[0]
+                            : bill.appointments);
                         const apptDateStr = linkedAppt?.date_heure
                           ? parseClinicDate(linkedAppt.date_heure).toLocaleDateString('fr-FR')
                           : null;
@@ -1729,10 +1856,12 @@ export function Finance() {
                             FINANCE_PAGE_SIZE
                         )
                         .map((bill) => {
-                        const date = getBillDate(bill);
-                        const linkedAppt = Array.isArray(bill.appointments)
-                          ? bill.appointments[0]
-                          : bill.appointments;
+                        const date = getBillDate(bill, appointmentsByIdMap);
+                        const linkedAppt =
+                          (bill.appointment_id && appointmentsByIdMap.get(bill.appointment_id)) ||
+                          (Array.isArray(bill.appointments)
+                            ? bill.appointments[0]
+                            : bill.appointments);
                         const apptDateStr = linkedAppt?.date_heure
                           ? parseClinicDate(linkedAppt.date_heure).toLocaleDateString('fr-FR')
                           : null;
@@ -2348,10 +2477,11 @@ export function Finance() {
         fromRoute="finance"
         onClose={() => setClubForAccessModal(null)}
         onUpdated={async () => {
-          const updatedClubs = await fetchPartnerClubs(supabase, patientsList);
-          setPartnerClubs(updatedClubs);
+          const updatedAdminClubs = await fetchAdminPartnerClubs(supabase);
+          setAdminPartnerClubs(updatedAdminClubs);
+          const mergedClubs = mergePartnerClubsWithPatients(updatedAdminClubs, patientsList);
           if (clubForAccessModal) {
-            const refreshed = updatedClubs.find(
+            const refreshed = mergedClubs.find(
               (c) => c.name.toLowerCase() === clubForAccessModal.name.toLowerCase()
             );
             if (refreshed) setClubForAccessModal(refreshed);
