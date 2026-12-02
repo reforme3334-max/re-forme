@@ -5,10 +5,12 @@ import { LineChart, Line, PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, Cart
 import { supabase } from '../lib/supabaseClient';
 import { Button } from '../components/ui/button';
 import { MultiMonthPicker } from '../components/ui/MultiMonthPicker';
+import { ExactDaysRangePicker } from '../components/ui/ExactDaysRangePicker';
 import { useAppointmentNotifications } from '../contexts/AppointmentNotificationsContext';
 import { PatientNameLink } from '../components/patients/PatientNameLink';
 import { openPatientDossier } from '../lib/patientNavigation';
 import { 
+  CustomDayRange,
   getBillDate, 
   getDateRange, 
   getPreviousDateRange, 
@@ -95,6 +97,14 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
   const [loading, setLoading] = useState(() => !hasCachedClinicBundle(['patients', 'billings', 'appointments', 'treatments']));
   const [filter, setFilter] = useState('month');
   const [customDate, setCustomDate] = useState(() => getMoroccoTodayStr());
+  const [customDayRange, setCustomDayRange] = useState<CustomDayRange>(() => {
+    const end = getMoroccoNow();
+    const start = new Date(end.getFullYear(), end.getMonth(), end.getDate() - 6);
+    const fmt = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    return { startDate: fmt(start), endDate: fmt(end) };
+  });
+  const [dayRangePickerTrigger, setDayRangePickerTrigger] = useState(0);
   const [selectedMonths, setSelectedMonths] = useState<string[]>(() => {
     const now = getMoroccoNow();
     return [`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`];
@@ -249,8 +259,8 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
 
   const dashboardData = useMemo(() => {
     const now = getMoroccoNow();
-    const dateRange = getDateRange(filter, customDate, selectedMonths);
-    const prevDateRange = getPreviousDateRange(filter, customDate, selectedMonths);
+    const dateRange = getDateRange(filter, customDate, selectedMonths, customDayRange);
+    const prevDateRange = getPreviousDateRange(filter, customDate, selectedMonths, customDayRange);
     const filterLabel = dateRange.label;
 
     const cleanBillings = sanitizeBillings(rawData.billings, rawData.appointments);
@@ -510,7 +520,7 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
       patientsSansAccesList: patientsSansAcces.slice(0, 10),
       attendanceAlerts: attendanceAlerts
     };
-  }, [rawData, filter, customDate, selectedMonths]);
+  }, [rawData, filter, customDate, selectedMonths, customDayRange]);
 
   const recentPainPatients = useMemo(() => {
     return (rawData.patients || [])
@@ -963,12 +973,15 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
                 setFilter(next);
                 if (next === 'months') {
                   setMonthPickerTrigger((c) => c + 1);
+                } else if (next === 'range') {
+                  setDayRangePickerTrigger((c) => c + 1);
                 }
               }}
               className="bg-transparent border-none text-sm font-medium text-slate-700 focus:ring-0 cursor-pointer py-1 pr-8 pl-2 outline-none"
             >
               <option value="all">Tout le temps</option>
               <option value="exact">Date exacte</option>
+              <option value="range">Durée exacte (plusieurs jours)</option>
               <option value="today">Aujourd'hui</option>
               <option value="7days">7 derniers jours</option>
               <option value="week">Cette semaine</option>
@@ -977,6 +990,13 @@ export function Dashboard({ onSelectPatient }: { onSelectPatient?: (id: string) 
               <option value="year">Cette année</option>
             </select>
           </div>
+          {filter === 'range' && (
+            <ExactDaysRangePicker
+              value={customDayRange}
+              onChange={setCustomDayRange}
+              openTrigger={dayRangePickerTrigger}
+            />
+          )}
           {filter === 'months' && (
             <MultiMonthPicker
               selectedMonths={selectedMonths}

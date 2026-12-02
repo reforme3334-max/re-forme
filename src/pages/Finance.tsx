@@ -25,10 +25,12 @@ import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
 import { Button } from '../components/ui/button';
 import { Modal } from '../components/ui/modal';
 import { MultiMonthPicker } from '../components/ui/MultiMonthPicker';
+import { ExactDaysRangePicker } from '../components/ui/ExactDaysRangePicker';
 import { PatientNameLink } from '../components/patients/PatientNameLink';
 import { ClubAccessModal } from '../components/clubs/ClubAccessModal';
 import { openClubPortalPreview } from '../lib/clubPortalUtils';
 import {
+  CustomDayRange,
   getBillDate,
   getDateRange,
   isDateInRange,
@@ -98,6 +100,14 @@ export function Finance() {
   });
   const [dateFilter, setDateFilter] = useState('month');
   const [customDate, setCustomDate] = useState(() => getMoroccoTodayStr());
+  const [customDayRange, setCustomDayRange] = useState<CustomDayRange>(() => {
+    const end = getMoroccoNow();
+    const start = new Date(end.getFullYear(), end.getMonth(), end.getDate() - 6);
+    const fmt = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    return { startDate: fmt(start), endDate: fmt(end) };
+  });
+  const [dayRangePickerTrigger, setDayRangePickerTrigger] = useState(0);
   const [selectedMonths, setSelectedMonths] = useState<string[]>(() => {
     const now = getMoroccoNow();
     return [`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`];
@@ -339,7 +349,7 @@ export function Finance() {
   };
 
   // Calculate metrics based on centralized dateRange
-  const dateRange = getDateRange(dateFilter, customDate, selectedMonths);
+  const dateRange = getDateRange(dateFilter, customDate, selectedMonths, customDayRange);
   const filterLabel = dateRange.label;
 
   const filteredBillingsAll = billings.filter((b) => isDateInRange(getBillDate(b), dateRange));
@@ -822,14 +832,20 @@ export function Finance() {
               onChange={(e) => {
                 const next = e.target.value;
                 setDateFilter(next);
+                setUnpaidPage(1);
+                setRecettesPage(1);
+                setExpensesPage(1);
                 if (next === 'months') {
                   setMonthPickerTrigger((c) => c + 1);
+                } else if (next === 'range') {
+                  setDayRangePickerTrigger((c) => c + 1);
                 }
               }}
               className="bg-transparent border-none text-sm font-medium text-slate-700 focus:ring-0 cursor-pointer py-1 pr-8 pl-2 outline-none"
             >
               <option value="day">Aujourd'hui</option>
               <option value="exact">Date exacte</option>
+              <option value="range">Durée exacte (plusieurs jours)</option>
               <option value="7days">7 derniers jours</option>
               <option value="week">Cette semaine</option>
               <option value="month">Ce mois</option>
@@ -838,6 +854,18 @@ export function Finance() {
               <option value="all">Tout le temps</option>
             </select>
           </div>
+          {dateFilter === 'range' && (
+            <ExactDaysRangePicker
+              value={customDayRange}
+              onChange={(next) => {
+                setCustomDayRange(next);
+                setUnpaidPage(1);
+                setRecettesPage(1);
+                setExpensesPage(1);
+              }}
+              openTrigger={dayRangePickerTrigger}
+            />
+          )}
           {dateFilter === 'months' && (
             <MultiMonthPicker
               selectedMonths={selectedMonths}

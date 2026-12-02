@@ -1,11 +1,17 @@
 import { supabase } from './supabaseClient';
 import { getMoroccoNow, parseClinicDate, parseUtcToMoroccoDate } from './timeUtils';
 
+export interface CustomDayRange {
+  startDate: string;
+  endDate: string;
+}
+
 export interface DateRange {
   startDate: Date | null;
   endDate: Date | null;
   label: string;
   monthKeys?: Set<string>;
+  dayCount?: number;
 }
 
 const SHORT_FR_MONTHS = [
@@ -48,6 +54,61 @@ export function formatSelectedMonthsLabel(monthKeys: string[]): string {
     return `${parsed.length} mois (${years[0]})`;
   }
   return `${parsed.length} mois sélectionnés`;
+}
+
+function parseIsoYmd(ymd?: string | null): { y: number; m: number; d: number } | null {
+  if (!ymd) return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.trim());
+  if (!match) return null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  if (!Number.isFinite(y) || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  return { y, m, d };
+}
+
+export function normalizeCustomDayRange(range?: Partial<CustomDayRange> | null): CustomDayRange | null {
+  const rawStart = parseIsoYmd(range?.startDate);
+  const rawEnd = parseIsoYmd(range?.endDate);
+  if (!rawStart && !rawEnd) return null;
+
+  const s = rawStart || rawEnd!;
+  const e = rawEnd || rawStart!;
+  const sStr = `${s.y}-${String(s.m).padStart(2, '0')}-${String(s.d).padStart(2, '0')}`;
+  const eStr = `${e.y}-${String(e.m).padStart(2, '0')}-${String(e.d).padStart(2, '0')}`;
+  return sStr <= eStr
+    ? { startDate: sStr, endDate: eStr }
+    : { startDate: eStr, endDate: sStr };
+}
+
+export function getCustomDayRangeCount(range?: Partial<CustomDayRange> | null): number {
+  const norm = normalizeCustomDayRange(range);
+  if (!norm) return 0;
+  const s = parseIsoYmd(norm.startDate)!;
+  const e = parseIsoYmd(norm.endDate)!;
+  const utcStart = Date.UTC(s.y, s.m - 1, s.d);
+  const utcEnd = Date.UTC(e.y, e.m - 1, e.d);
+  return Math.max(1, Math.round((utcEnd - utcStart) / 86_400_000) + 1);
+}
+
+export function formatExactDaysRangeLabel(range?: Partial<CustomDayRange> | null): string {
+  const norm = normalizeCustomDayRange(range);
+  if (!norm) return 'Choisir une durée';
+  const s = parseIsoYmd(norm.startDate)!;
+  const e = parseIsoYmd(norm.endDate)!;
+  const dayCount = getCustomDayRangeCount(norm);
+  const sDay = String(s.d).padStart(2, '0');
+  const sMonth = String(s.m).padStart(2, '0');
+  const eDay = String(e.d).padStart(2, '0');
+  const eMonth = String(e.m).padStart(2, '0');
+
+  if (norm.startDate === norm.endDate) {
+    return `${sDay}/${sMonth}/${s.y}`;
+  }
+  if (s.y === e.y) {
+    return `Du ${sDay}/${sMonth} au ${eDay}/${eMonth}/${e.y} (${dayCount} j)`;
+  }
+  return `Du ${sDay}/${sMonth}/${s.y} au ${eDay}/${eMonth}/${e.y} (${dayCount} j)`;
 }
 
 /**
@@ -273,7 +334,8 @@ export function getBillDate(b: any): Date {
 export function getDateRange(
   filter: string,
   customDate?: string,
-  selectedMonths?: string[]
+  selectedMonths?: string[],
+  customDayRange?: Partial<CustomDayRange> | null
 ): DateRange {
   const now = getMoroccoNow();
 
@@ -365,6 +427,26 @@ export function getDateRange(
     }
   }
 
+  if (filter === 'range') {
+    const normalized = normalizeCustomDayRange(customDayRange);
+    if (normalized) {
+      const s = parseIsoYmd(normalized.startDate)!;
+      const e = parseIsoYmd(normalized.endDate)!;
+      const start = new Date(s.y, s.m - 1, s.d, 0, 0, 0, 0);
+      const end = new Date(e.y, e.m - 1, e.d, 23, 59, 59, 999);
+      const dayCount = getCustomDayRangeCount(normalized);
+      return {
+        startDate: start,
+        endDate: end,
+        label: formatExactDaysRangeLabel(normalized),
+        dayCount,
+      };
+    }
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    return { startDate: start, endDate: end, label: "Aujourd'hui", dayCount: 1 };
+  }
+
   return { startDate: null, endDate: null, label: 'Tout le temps' };
 }
 
@@ -374,9 +456,10 @@ export function getDateRange(
 export function getPreviousDateRange(
   filter: string,
   customDate?: string,
-  selectedMonths?: string[]
+  selectedMonths?: string[],
+  customDayRange?: Partial<CustomDayRange> | null
 ): DateRange {
-  const current = getDateRange(filter, customDate, selectedMonths);
+  const current = getDateRange(filter, customDate, selectedMonths, customDayRange);
   if (!current.startDate || !current.endDate || filter === 'all') {
     return { startDate: null, endDate: null, label: '' };
   }
@@ -457,11 +540,20 @@ export function getPreviousDateRange(
     return { startDate: start, endDate: end, label: 'Année précédente' };
   }
 
-  if (filter === 'exact' && current.startDate && current.endDate) {
-    const diff = current.endDate.getTime() - current.startDate.getTime();
-    const end = new Date(current.startDate.getTime() - 1);
-    const start = new Date(end.getTime() - diff);
-    return { startDate: start, endDate: end, label: 'Période précédente' };
+  if ((filter === 'exact' || filter === 'range') && current.startDate && current.endDate) {
+    const days = current.dayCount || 1;
+    const end = new Date(current.startDate);
+    end.setDate(end.getDate() - 1);
+    end.setHours(23, 59, 59, 999);
+    const start = new Date(current.startDate);
+    start.setDate(start.getDate() - days);
+    start.setHours(0, 0, 0, 0);
+    return {
+      startDate: start,
+      endDate: end,
+      label: days > 1 ? `${days} jours précédents` : 'Jour précédent',
+      dayCount: days,
+    };
   }
 
   return { startDate: null, endDate: null, label: '' };
